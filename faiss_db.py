@@ -33,8 +33,8 @@ def get_vector_store(meeting_chunks, index_name):
     vector_store.save_local(index_name)
 
 def create_vector_store():
-    # current_year = str(datetime.datetime.now().year)
-    current_year = '2023'
+    current_year = str(datetime.datetime.now().year)
+    # current_year = '2023'
     if not os.path.exists("FAISS_DB"):
         os.makedirs('FAISS_DB')
     text_files = [f for f in os.listdir(f"output/{current_year}/story_files")]

@@ -1,6 +1,7 @@
 import os
 import pandas as pd
 import datetime
+import calendar
 
 def fill_missing_values(df):
     
@@ -54,6 +55,44 @@ def fill_missing_values(df):
     
     return df_filled
 
+def generate_metadata_chunk(df, institution_name, year):
+    """Builds ONE metadata chunk (plain text) summarising the whole Excel file."""
+    # One row per meeting (df is already filled, so the first row of each meeting has all the data)
+    meetings = df.drop_duplicates(subset='Identifier').copy()
+    meetings['full_name'] = meetings['full_name'].astype(str).str.strip()
+    meetings['Position'] = meetings['Position'].astype(str).str.strip()
+    meetings['Shape'] = meetings['Shape'].astype(str).str.strip()
+
+    # Take only "YYYY-MM-DD HH:MM:SS" so the "-04" timezone suffix can't break parsing
+    meetings['parsed_date'] = pd.to_datetime(
+        meetings['date'].astype(str).str[:19], errors='coerce'
+    )
+
+    total_meetings = meetings['Identifier'].nunique()
+
+    lines = []
+    lines.append(f"METADATA SUMMARY: {institution_name} - Year {year}")
+    lines.append(
+        f"Total number of meetings held in {year} ({institution_name}): {total_meetings}. "
+        f"Each meeting is counted once using its unique Identifier."
+    )
+
+    # --- Meetings per month ---
+    lines.append(f"\nNumber of meetings held in each month of {year}:")
+    month_counts = (
+        meetings['parsed_date'].dt.month.value_counts()
+        .reindex(range(1, 13), fill_value=0)
+    )
+    for month_num, count in month_counts.items():
+        lines.append(f"- {calendar.month_name[month_num]} {year}: {count} meetings")
+
+    # --- Meetings per meeting type (Shape) ---
+    lines.append(f"\nNumber of meetings by type (Shape) in {year}:")
+    for shape, count in meetings['Shape'].value_counts().items():
+        lines.append(f"- {shape}: {count} meetings")
+
+    return "\n".join(lines)
+
 def generate_formatted_story(group):
     # Extract general meeting details (assume they are the same within a group)
     official_name = group['full_name'].iloc[0]
@@ -79,13 +118,19 @@ def generate_formatted_story(group):
     # Compile the formatted story
     story = (
         f"On {pd.to_datetime(date).strftime('%B %d, %Y')} at {pd.to_datetime(date).strftime('%I:%M %p')}, "
-        f"{official_name}, the {position}, attended a {shape.lower()} meeting via {place}. "
-        f"The meeting lasted {duration} and focused on the {subjects_covered}.\n\n"
-        f"**Purpose:**\n{specification}.\n\n"
-        f"**Participants:**\nThe meeting included:\n{assistant_text}\n\n"
+        f"a {shape.lower()} meeting was held at {place}. "
+        f"This meeting was registered under the administration of {official_name}, {position}. "
+        f"The meeting lasted {duration} and focused on: {subjects_covered}.\n\n"
+        
+        f"**Purpose:**\n{specification}\n\n"
+        
+        f"**Hosting Official:**\n{official_name} ({position})\n\n"
+        
+        f"**Participants:**\n"
+        f"The following attendees were present:\n{assistant_text}\n\n"
+        
         f"**Key Details:**\n"
         f"Meeting Identifier: {group['Identifier'].iloc[0]}\n"
-        f"Platform: {place}\n"
         f"Duration: {duration}\n"
         f"Subjects Discussed: {subjects_covered}\n\n"
         f"Source Link: {link}\n"
@@ -119,14 +164,22 @@ def generate_narratives():
 
             df = fill_missing_values(df)
 
-            grouped = df.groupby('Identifier', group_keys=False)
-            formatted_stories = grouped.apply(generate_formatted_story)
             base_name = os.path.splitext(file_name)[0]
+            metadata_chunk = generate_metadata_chunk(df, base_name, current_year)
+
+            formatted_stories = [
+                generate_formatted_story(group)
+                for _, group in df.groupby('Identifier', sort=True)
+            ]
             output_file = os.path.join(output_dir, f"{base_name}.txt")
 
             with open(output_file, "w", encoding="utf-8") as f_out:
+                # 1) Metadata chunk goes FIRST
+                f_out.write(metadata_chunk + "\n\n---\n\n")
+                # 2) Then one story per meeting
                 for story in formatted_stories:
                     f_out.write(story + "\n\n---\n\n")
+
             print(f"Formatted stories have been saved to {output_file}.")
         except Exception as e:
             print(f"An error occurred while processing {file_path}: {e}")
