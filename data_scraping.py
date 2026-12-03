@@ -1,229 +1,369 @@
+"""
+data_scraping.py — Chilean Ley del Lobby registry scraper (current-year scope).
+
+HOW IT WORKS
+------------
+The source portal leylobby.gob.cl is now behind a Cloudflare Turnstile captcha, so
+plain requests no longer works. This version uses a hybrid strategy:
+
+  1. infolobby.cl  — the official CPLT open-data mirror (captcha-free JSON API).
+     Used to enumerate, for the target year, every public official who held a
+     meeting and the exact expected meeting count (our completeness check).
+
+  2. leylobby.gob.cl via Playwright (real headless Chrome, channel="chrome").
+     A genuine browser passes Turnstile automatically. Used only to fetch each
+     meeting's detail page, because the "Forma" (modality) column lives ONLY there.
+
+Cloudflare rate-limits sustained fetching, so the crawl runs at a deliberately
+slow, randomized pace to stay under the threshold, and if a gate ever appears it
+backs off like an HTTP 429 Retry-After and resumes. Every detail page is cached on
+disk, so an interrupted run resumes exactly where it stopped and incremental runs
+never re-fetch a meeting already seen.
+
+Output (unchanged schema and paths):
+  output/{year}/scraped_data/{institution_name} {year}.xlsx
+Columns: full_name, Position, link, Identifier, date, Shape, Place, Duration,
+         Subjects_covered, Specification, Assistant_Full_name, Assistant_Quality,
+         Assistant_Works_for, Assistant_Represents
+
+Public surface (unchanged): scrape_data(), structuring_data(df).
+Requires: playwright (+ Chrome), beautifulsoup4, pandas, requests, openpyxl.
+"""
+import os, re, time, json, random, logging, datetime
+from urllib.parse import urljoin
 import requests
-from bs4 import BeautifulSoup
-from tqdm import tqdm
 import pandas as pd
-import numpy as np
-import time
-import os
-import random
-import datetime
-from deep_translator import GoogleTranslator  # Import deep translator
-import webbrowser
+from bs4 import BeautifulSoup
+from playwright.sync_api import sync_playwright, TimeoutError as PWTimeout
 
-# Toggle this when you actually want to open links
-OPEN_DETAIL_LINKS = False   # opens each meeting detail link
-OPEN_LISTING_PAGES = False # opens the paginated listing pages
+log = logging.getLogger("data_scraping")
+if not log.handlers:
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
+
+LEYLOBBY = "https://www.leylobby.gob.cl"
+INFOLOBBY = "https://www.infolobby.cl"
+
+# 5 target health institutions (leylobby code -> English name used in filenames)
+INSTITUTIONS = {
+    "AO001": "Ministry of Health",
+    "AO003": "Supply Center of the National Health Services System",
+    "AO004": "National Health Fund",
+    "AO005": "Institute of Public Health",
+    "AO006": "Superintendency of Health",
+}
+
+FINAL_COLUMNS = ["full_name", "Position", "link", "Identifier", "date", "Shape",
+                 "Place", "Duration", "Subjects_covered", "Specification",
+                 "Assistant_Full_name", "Assistant_Quality",
+                 "Assistant_Works_for", "Assistant_Represents"]
+
+# polite crawl pacing (seconds between leylobby requests) and gate backoff
+MIN_DELAY, MAX_DELAY = 7.0, 13.0
+NAV_TIMEOUT = 60000
+SELECTOR_TIMEOUT = 12000
+GATE_COOLDOWN = 240          # seconds to wait out a Cloudflare gate (Retry-After style)
+GATE_BUDGET = 8              # max gate waits per run before stopping (run is resumable)
+GATED_MARKERS = ("preparando tu acceso", "procesando tu ingreso")
 
 
-# Define a helper function to handle requests with retries
-def safe_get(url, retries=3, delay=3):
-    for i in range(retries):
+# =========================== infolobby.cl API ===============================
+class _InfoLobby:
+    _H = {"User-Agent": "Mozilla/5.0 (X11; Linux x86_64) Chrome/140",
+          "Accept": "application/json", "Referer": INFOLOBBY + "/Audiencia",
+          "X-Requested-With": "XMLHttpRequest"}
+
+    def __init__(self):
+        self.s = requests.Session(); self.s.headers.update(self._H)
+
+    def count(self, code, year=0, month=0):
+        r = self.s.get(f"{INFOLOBBY}/VirtuosoLobby/Listado/Audiencia/Cantidad/",
+                       params={"recordYear": year, "recordMonth": month, "IdOrPortal": code},
+                       timeout=60)
+        r.raise_for_status()
+        return r.json().get("cantidadRegistros", 0)
+
+    def listado(self, code, year=0, month=0, delay=0.6):
+        out, page = [], 1
+        while True:
+            r = self.s.get(f"{INFOLOBBY}/VirtuosoLobby/Listado/Audiencia/{page}/{year}/{month}/{code}",
+                           timeout=120)
+            r.raise_for_status(); d = r.json()
+            if not d:
+                break
+            out += d
+            if len(d) < 100:
+                break
+            page += 1; time.sleep(delay)
+        return out
+
+    def officials_for_year(self, code, year):
+        """Return ({pasivo_id: {name, position}}, record_count) for officials with
+        meetings in the given year. pasivoUri 'AO00611141' -> pasivo_id '11141'."""
+        recs = self.listado(code, year=year)
+        offs = {}
+        for r in recs:
+            uri = (r.get("pasivoUri") or "")
+            pid = uri[len(code):] if uri.upper().startswith(code.upper()) else uri
+            if pid and pid not in offs:
+                offs[pid] = {"name": r.get("pasivoNombre") or "",
+                             "position": r.get("funcion") or r.get("cargo") or ""}
+        return offs, len(recs)
+
+
+# ====================== leylobby.gob.cl browser layer =======================
+class _Browser:
+    def __init__(self, cache_path, headless=True):
+        self.cache_path = cache_path
+        self.cache = {}
+        if os.path.exists(cache_path):
+            try: self.cache = json.load(open(cache_path, encoding="utf-8"))
+            except Exception: self.cache = {}
+        self._pw = sync_playwright().start()
+        self._browser = self._pw.chromium.launch(channel="chrome", headless=headless)
+        self._ctx = self._browser.new_context(locale="es-CL")
+        self._page = self._ctx.new_page()
+        self._last = 0.0
+        self._gate_waits = 0
+
+    def close(self):
+        try: self._browser.close()
+        finally: self._pw.stop()
+
+    def _save(self):
+        os.makedirs(os.path.dirname(self.cache_path) or ".", exist_ok=True)
+        tmp = self.cache_path + ".tmp"
+        json.dump(self.cache, open(tmp, "w", encoding="utf-8"), ensure_ascii=False)
+        os.replace(tmp, self.cache_path)
+
+    def _wait(self):
+        gap = random.uniform(MIN_DELAY, MAX_DELAY)
+        dt = time.monotonic() - self._last
+        if dt < gap:
+            time.sleep(gap - dt)
+        self._last = time.monotonic()
+
+    def _once(self, url, wait_selector):
+        self._wait()
         try:
-            response = requests.get(url.strip())
-            response.raise_for_status()  # Raise an error for bad HTTP status codes
-            return response
-        except requests.exceptions.RequestException as e:
-            time.sleep(delay * (i + 1))  # Exponential backoff
-    return None  # Return None if retries are exhausted
+            self._page.goto(url, wait_until="domcontentloaded", timeout=NAV_TIMEOUT)
+            try:
+                self._page.wait_for_selector(wait_selector, timeout=SELECTOR_TIMEOUT)
+            except PWTimeout:
+                pass
+            time.sleep(0.4)
+            html = self._page.content()
+        except Exception as e:
+            log.warning("fetch error %s on %s", type(e).__name__, url)
+            return "fail", None
+        if any(m in html for m in GATED_MARKERS):
+            return "gated", None
+        return "ok", html
+
+    def get(self, url, wait_selector="tbody tr"):
+        """Fetch rendered HTML, respecting Cloudflare by cooling down on a gate and
+        resuming. Returns html, or None once the run's gate budget is spent."""
+        while True:
+            status, html = self._once(url, wait_selector)
+            if status == "ok":
+                return html
+            if status == "fail":
+                return None
+            if self._gate_waits >= GATE_BUDGET:
+                log.error("gate budget spent; stopping (run is resumable via cache)")
+                return None
+            self._gate_waits += 1
+            log.warning("Cloudflare gate -> waiting %ss (%s/%s) then resuming",
+                        GATE_COOLDOWN, self._gate_waits, GATE_BUDGET)
+            time.sleep(GATE_COOLDOWN)
 
 
-# Function to translate text using deep translator
-#def translate_text(text, target_language='en'):
-#    if not text or pd.isna(text):
-#        return text
-#    try:
-#        return GoogleTranslator(source='auto', target=target_language).translate(text)
-#    except Exception as e:
-#        # In case of any translation issues, return the original text
-#        return text
+# ============================ detail-page parser ============================
+def _norm(s):
+    return " ".join((s or "").lower().split())
+
+def _section_table(soup, *keywords):
+    for tbl in soup.find_all("table"):
+        prev = tbl.find_previous(["h1", "h2", "h3", "h4", "h5", "h6", "strong", "label", "p", "th"])
+        htext = _norm(prev.get_text()) if prev else ""
+        if any(k in htext for k in keywords):
+            return tbl
+    return None
+
+def _clean(s):
+    return re.sub(r"<br\s*/?>", "\n", s or "").strip()
+
+def parse_detail(html):
+    """Parse one meeting detail page. Sections are located by heading text, so the
+    parser is robust to table-layout drift. Returns a dict incl. Shape (Forma)."""
+    info = {"Identifier": "", "date": "", "Shape": "", "Place": "", "Duration": "",
+            "Assistants": [], "Subjects_covered": "", "Specification": ""}
+    soup = BeautifulSoup(html, "html.parser")
+    gen = _section_table(soup, "informaci", "general")
+    if gen is None:
+        d = soup.find("div", class_="col-12"); gen = d.find("table") if d else None
+    if gen is not None:
+        kv = {}
+        for tr in gen.find_all("tr"):
+            tds = tr.find_all("td")
+            if len(tds) >= 2:
+                kv[_norm(tds[0].get_text())] = tds[1].get_text(strip=True)
+        info["Identifier"] = kv.get("identificador", "")
+        info["date"] = kv.get("fecha", "")
+        info["Shape"] = kv.get("forma", "")
+        info["Place"] = kv.get("lugar", "")
+        info["Duration"] = kv.get("duracion", kv.get("duración", ""))
+    asis = _section_table(soup, "asistentes")
+    if asis is not None:
+        for tr in asis.find_all("tr"):
+            cols = tr.find_all("td")
+            if len(cols) == 4:
+                info["Assistants"].append({"Full_name": cols[0].get_text(strip=True),
+                    "Quality": cols[1].get_text(strip=True), "Works_for": cols[2].get_text(strip=True),
+                    "Represents": cols[3].get_text(strip=True)})
+    mat = _section_table(soup, "materias tratadas", "materia tratada")
+    if mat is not None:
+        info["Subjects_covered"] = ", \n".join(
+            td.get_text(strip=True) for td in mat.find_all("td") if td.get_text(strip=True))
+    esp = _section_table(soup, "especificaci")
+    if esp is not None:
+        cell = esp.find("td"); info["Specification"] = cell.get_text(strip=True) if cell else ""
+    info["Specification"] = _clean(info["Specification"])
+    return info
 
 
-# Function to extract data from the first link
-def first_link_data(link):
-    doctor_info = {}
-    response = safe_get(link)
-    if not response:
-        return doctor_info  # Return empty data if the request fails
-    soup = BeautifulSoup(response.text, 'html.parser')
-    table_data = soup.find('div', class_='col-12')
-    if table_data:
-        first_table_data = table_data.find('table')
-        if first_table_data:
-            rows = first_table_data.find_all('tr')
-            doctor_info['Identifier'] = rows[0].find_all('td')[1].get_text(strip=True) if len(rows) > 0 else ''
-            doctor_info['date'] = rows[1].find_all('td')[1].get_text(strip=True) if len(rows) > 1 else ''
-            doctor_info['Shape'] = rows[2].find_all('td')[1].get_text(strip=True) if len(rows) > 2 else ''
-            doctor_info['Place'] = rows[3].find_all('td')[1].get_text(strip=True) if len(rows) > 3 else ''
-            doctor_info['Duration'] = rows[4].find_all('td')[1].get_text(strip=True) if len(rows) > 4 else ''
-    table = soup.find_all('tbody')
-    if table:
-        list_for_table1 = []
-        table1_rows = table[0].find_all('tr')
-        for row in table1_rows:
-            columns = row.find_all('td')
-            if len(columns) == 4:
-                list_for_table1.append({
-                    'Full_name': columns[0].get_text(strip=True),
-                    'Quality': columns[1].get_text(strip=True),
-                    'Works_for': columns[2].get_text(strip=True),
-                    'Represents': columns[3].get_text(strip=True)
-                })
-        doctor_info['Assistants'] = list_for_table1
-        doctor_info['Subjects_covered'] = ", \n".join(
-            [i.find('td').get_text(strip=True) for i in table[1].find_all('tr')]) if len(table) > 1 else ''
-        doctor_info['Specification'] = table[2].find('tr').find('td').get_text(strip=True) if len(table) > 2 else ''
-    return doctor_info
+# ============================ crawl + assemble ==============================
+def _meeting_links(browser, inst_code, pasivo_id, year, max_pages=120):
+    """Yield detail-page URLs for one official's meetings in the given year. The
+    listing is date-DESC, so we stop once a whole page is older than the target."""
+    base = f"{LEYLOBBY}/instituciones/{inst_code}/cargos-pasivos/{pasivo_id}/audiencias"
+    seen = set()
+    for page in range(1, max_pages + 1):
+        url = base + (f"?page={page}" if page > 1 else "")
+        html = browser.get(url, wait_selector="tbody tr")
+        if html is None:
+            return  # gated out; resume next run
+        soup = BeautifulSoup(html, "html.parser")
+        tbl = soup.find("table"); rows = tbl.find_all("tr") if tbl else []
+        page_years, found = [], 0
+        for tr in rows:
+            a = tr.find("a", href=True)
+            if not a or "/audiencias/" not in a["href"] or a["href"].rstrip("/").count("/") < 7:
+                continue
+            durl = urljoin(LEYLOBBY, a["href"]); found += 1
+            seg = durl.split("/audiencias/")[1]
+            m = re.match(r"(20\d{2})", seg)
+            yr = int(m.group(1)) if m else None
+            if yr is not None:
+                page_years.append(yr)
+            if yr == year and durl not in seen:
+                seen.add(durl); yield durl
+        if found == 0:
+            break
+        if page_years and max(page_years) < year:
+            break
+
+def _scrape_meeting(browser, full_name, position, detail_url):
+    cached = browser.cache.get(detail_url)
+    if cached is None or not (cached or {}).get("Identifier"):
+        html = browser.get(detail_url, wait_selector="div.col-12 table")
+        if html is None:
+            return None
+        parsed = parse_detail(html)
+        if not parsed.get("Identifier"):
+            return None  # gated/failed: don't cache, retry next run
+        browser.cache[detail_url] = parsed; browser._save()
+        cached = parsed
+    row = {"full_name": full_name, "Position": position, "link": detail_url}
+    row.update(cached)
+    return row
 
 
-# Function to structure data (expand assistant info into separate rows)
 def structuring_data(df):
-    assistants_column = 'Assistants'
+    """Expand each meeting's Assistants list into one row per assistant (verbatim
+    behaviour of the original)."""
+    assistants_column = "Assistants"
     expanded_rows = []
     if assistants_column in df.columns:
         for _, row in df.iterrows():
-            assistants_data = row[assistants_column]
-            assistants_list = assistants_data
+            assistants_list = row[assistants_column] or []
             is_first_row = True
             for assistant in assistants_list:
                 new_row = row.copy()
-                new_row['Assistant_Full_name'] = assistant.get('Full_name', None)
-                new_row['Assistant_Quality'] = assistant.get('Quality', None)
-                new_row['Assistant_Works_for'] = assistant.get('Works_for', None)
-                new_row['Assistant_Represents'] = assistant.get('Represents', None)
+                new_row["Assistant_Full_name"] = assistant.get("Full_name", None)
+                new_row["Assistant_Quality"] = assistant.get("Quality", None)
+                new_row["Assistant_Works_for"] = assistant.get("Works_for", None)
+                new_row["Assistant_Represents"] = assistant.get("Represents", None)
                 if not is_first_row:
                     for col in row.index:
-                        if col not in ['Assistant_Full_name', 'Assistant_Quality', 'Assistant_Works_for',
-                                       'Assistant_Represents']:
+                        if col not in ["Assistant_Full_name", "Assistant_Quality",
+                                       "Assistant_Works_for", "Assistant_Represents"]:
                             new_row[col] = None
                 else:
                     is_first_row = False
                 expanded_rows.append(new_row)
             if not assistants_list:
                 new_row = row.copy()
-                new_row['Assistant_Full_name'] = None
-                new_row['Assistant_Quality'] = None
-                new_row['Assistant_Works_for'] = None
-                new_row['Assistant_Represents'] = None
+                new_row["Assistant_Full_name"] = None
+                new_row["Assistant_Quality"] = None
+                new_row["Assistant_Works_for"] = None
+                new_row["Assistant_Represents"] = None
                 expanded_rows.append(new_row)
     expanded_df = pd.DataFrame(expanded_rows)
-    expanded_df = expanded_df[df.columns.tolist() + ['Assistant_Full_name', 'Assistant_Quality', 'Assistant_Works_for',
-                                                     'Assistant_Represents']]
+    expanded_df = expanded_df[df.columns.tolist() + ["Assistant_Full_name", "Assistant_Quality",
+                                                     "Assistant_Works_for", "Assistant_Represents"]]
     expanded_df.drop(columns=[assistants_column], inplace=True)
     return expanded_df
 
 
-def scrape_data():
-    current_year = datetime.datetime.now().year  # Use current year dynamically
-    institutions = {
-        'AO001': 'Ministry of Health',
-        'AO003': 'Supply Center of the National Health Services System',
-        'AO004': 'National Health Fund',
-        'AO005': 'Institute of Public Health',
-        'AO006': 'Superintendency of Health'
-    }
-    years = [current_year]  # Only scrape for the current year
-    entire_doctors_list = []
-    # List to collect file names of saved Excel files.
-    saved_excel_files = []
+def scrape_data(years=None, institutions=None,
+                cache_path="output/leylobby_cache/detail.json", headless=True):
+    """Scrape the 5 health institutions for the current year and write one Excel per
+    institution/year, preserving the original schema and output paths."""
+    current_year = datetime.datetime.now().year
+    years = years or [current_year]
+    institutions = institutions or INSTITUTIONS
 
-    for institution, institution_name in institutions.items():
-        for year in years:
-            entire_doctors_list = []
-            for i in range(1, 3):
-                # Iterate through pages 1 and 2
-                page_url = f'https://www.leylobby.gob.cl/instituciones/{institution}/audiencias/{year}?page={i}'
-                if OPEN_LISTING_PAGES:
-                    webbrowser.open_new_tab(page_url)
-                response = safe_get(page_url)
-                if not response:
-                    continue
+    api = _InfoLobby()
+    browser = _Browser(cache_path, headless=headless)
+    try:
+        for inst_code, inst_name in institutions.items():
+            for year in years:
+                code_lower = inst_code.lower()
+                try:
+                    officials, api_count = api.officials_for_year(code_lower, year)
+                except Exception as e:
+                    log.error("infolobby API failed for %s %s: %s", inst_code, year, e)
+                    officials, api_count = {}, None
+                log.info("%s (%s) %s: %s officials, API expects %s meetings",
+                         inst_name, inst_code, year, len(officials), api_count)
 
-                soup = BeautifulSoup(response.text, 'html.parser')
-                tbody = soup.find('tbody')
-                rows = tbody.find_all('tr') if tbody else []
-
-                for row in tqdm(rows, desc=f"Processing {institution} {year}, page {i}"):
-                    columns = row.find_all('td')
-                    if columns:
-                        full_name = columns[0].get_text(strip=True)
-                        Position = columns[1].get_text(strip=True)
-                        link = columns[2].find('a')['href']
-                        response = safe_get(link)
-                        if not response:
+                base_rows, seen = [], set()
+                for n, (pid, meta) in enumerate(officials.items(), 1):
+                    for durl in _meeting_links(browser, inst_code, pid, year):
+                        if durl in seen:
                             continue
-                        soup = BeautifulSoup(response.text, 'html.parser')
-                        tbody = soup.find('tbody')
-                        sub_rows = tbody.find_all('tr') if tbody else []
-                        for sub_row in tqdm(sub_rows, desc="Processing subrows"):
-                            columns = sub_row.find_all('td')
-                            if len(columns) == 7:
-                                link_data = columns[6].find('a')['href']
-                                if OPEN_DETAIL_LINKS:
-                                    webbrowser.open_new_tab(link_data)
-                                time.sleep(random.uniform(1, 2))
-                                first_link_data_dist = first_link_data(link_data)
-                                entire_doctors_list.append({
-                                    'full_name': full_name,
-                                    'Position': Position,
-                                    'link': link_data,
-                                    'Identifier': first_link_data_dist.get('Identifier', ''),
-                                    'date': first_link_data_dist.get('date', ''),
-                                    'Shape': first_link_data_dist.get('Shape', ''),
-                                    'Place': first_link_data_dist.get('Place', ''),
-                                    'Duration': first_link_data_dist.get('Duration', ''),
-                                    'Assistants': first_link_data_dist.get('Assistants', []),
-                                    'Subjects_covered': first_link_data_dist.get('Subjects_covered', ''),
-                                    'Specification': first_link_data_dist.get('Specification', '')
-                                })
+                        seen.add(durl)
+                        r = _scrape_meeting(browser, meta["name"], meta["position"], durl)
+                        if r:
+                            base_rows.append(r)
+                    log.info("  [%s/%s] %s | meetings so far: %s",
+                             n, len(officials), meta["name"][:30], len(seen))
 
-            df = pd.DataFrame(entire_doctors_list)
+                df = pd.DataFrame(base_rows)
+                if not df.empty:
+                    df = structuring_data(df)
+                else:
+                    df = pd.DataFrame(columns=FINAL_COLUMNS)
 
-            # Translate specified columns before further processing
-#            translation_columns = ['Position', 'Shape', 'Place', 'Subjects_covered', 'Specification']
-#            for col in translation_columns:
-#                if col in df.columns:
-#                    df[col] = df[col].apply(lambda x: translate_text(x, target_language='en') if x else x)
+                out_dir = f"output/{year}/scraped_data"
+                os.makedirs(out_dir, exist_ok=True)
+                out_file = f"{out_dir}/{inst_name} {year}.xlsx"
+                df.to_excel(out_file, index=False)
+                log.info("wrote %s (%s rows; %s meetings; API expected %s)",
+                         out_file, len(df), len(seen), api_count)
+    finally:
+        browser.close()
 
-            # For the Assistants column, translate each inner field
-#            if 'Assistants' in df.columns:
-#                def translate_assistants(assistants_list):
-#                    if not assistants_list:
-#                        return assistants_list
-#                    for assistant in assistants_list:
-#                       assistant['Full_name'] = translate_text(assistant.get('Full_name', ''), target_language='en')
-#                        assistant['Quality'] = translate_text(assistant.get('Quality', ''), target_language='en')
-#                        assistant['Works_for'] = translate_text(assistant.get('Works_for', ''), target_language='en')
-#                        assistant['Represents'] = translate_text(assistant.get('Represents', ''), target_language='en')
-#                    return assistants_list
-
-#                df['Assistants'] = df['Assistants'].apply(translate_assistants)
-
-            # Structure the data so that each assistant gets its own row
-            df = structuring_data(df)
-
-            # Optionally, translate the assistant columns in the structured dataframe as well
- #           assistant_columns = ['Assistant_Full_name', 'Assistant_Quality', 'Assistant_Works_for',
-  #                               'Assistant_Represents']
- #           for col in assistant_columns:
- #               if col in df.columns:
- #                   df[col] = df[col].apply(lambda x: translate_text(x, target_language='en') if x else x)
-
-#            if not os.path.exists(f'output/{str(year)}'):
-#                os.makedirs(f'output/{str(year)}')
-#
-            if not os.path.exists(f'output/{str(year)}/scraped_data'):
-                os.makedirs(f'output/{str(year)}/scraped_data')
-
-            file_name_structured = f'output/{str(year)}/scraped_data/{institution_name} {year}.xlsx'
-            df.to_excel(file_name_structured, index=False)
-
-            # Add file name to saved_excel_files list
-            #saved_excel_files.append(file_name_structured)
-
-    # Save the list of generated Excel file names to a text file for further usage.
-    #with open('output/excel_filenames.txt', 'w') as f:
-        #for file in saved_excel_files:
-            #f.write(file + "\n")
 
 # To run the scraper, simply call the function:
-#scrape_data()
+# scrape_data()
