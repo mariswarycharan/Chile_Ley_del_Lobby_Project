@@ -508,6 +508,7 @@ def main():
         TextColumn("[bold]{task.description}"),
         BarColumn(),
         MofNCompleteColumn(),
+        TextColumn("{task.fields[unit]}"),
         TimeElapsedColumn(),
         console=console,
     )
@@ -522,7 +523,8 @@ def main():
         def on_institution_start(self, inst_name, inst_code, year, officials, api_count):
             self.inst_name = inst_name
             self.inst_total = api_count or officials or 1
-            self.inst = progress.add_task(f"{inst_name} ({inst_code})", total=self.inst_total)
+            self.inst = progress.add_task(f"{inst_name} ({inst_code})",
+                                          total=self.inst_total, unit="meetings")
 
         def on_official(self, idx, total, name, meetings):
             progress.update(self.inst, description=f"{self.inst_name} — {name[:28]}")
@@ -549,7 +551,7 @@ def main():
                   f"{len(insts)} institution(s): {', '.join(insts.values())}"
                   + (f"  [dim](limit {args.limit}/inst)[/dim]" if args.limit else ""))
     with progress:
-        rep.overall = progress.add_task("All institutions", total=len(insts))
+        rep.overall = progress.add_task("All institutions", total=len(insts), unit="")
         scrape_data(years=[args.year], institutions=insts, reporter=rep, limit=args.limit)
 
     table = Table(title=f"Scrape summary — {args.year}")
