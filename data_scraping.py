@@ -47,6 +47,10 @@ import requests
 import pandas as pd
 from bs4 import BeautifulSoup
 from playwright.sync_api import sync_playwright, TimeoutError as PWTimeout
+try:
+    from openpyxl.cell.cell import ILLEGAL_CHARACTERS_RE as _EXCEL_ILLEGAL_RE
+except ImportError:
+    _EXCEL_ILLEGAL_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f]")
 
 log = logging.getLogger("data_scraping")
 if not log.handlers:
@@ -273,14 +277,27 @@ class _InfoLobby:
 class _Browser:
     def __init__(self, cache_path, headless=True, reporter=None):
         self.cache_path = cache_path
+        self.state_path = (
+            os.path.join(os.path.dirname(cache_path) or ".", "state.json")
+            if cache_path else None
+        )
         self.cache = {}
+        self.completed_officials = set()
         self._dirty = 0
+        self._state_dirty = False
         if cache_path and os.path.exists(cache_path):
             try:
                 with open(cache_path, encoding="utf-8") as f:
                     self.cache = json.load(f)
             except Exception:
                 self.cache = {}
+        if self.state_path and os.path.exists(self.state_path):
+            try:
+                with open(self.state_path, encoding="utf-8") as f:
+                    data = json.load(f)
+                    self.completed_officials = set(data.get("completed_officials") or [])
+            except Exception:
+                self.completed_officials = set()
         self._pw = sync_playwright().start()
         self._browser = self._pw.chromium.launch(channel="chrome", headless=headless)
         self._ctx = self._browser.new_context(locale="es-CL")
@@ -312,15 +329,43 @@ class _Browser:
         os.replace(tmp, self.cache_path)
         self._dirty = 0
 
+    def _save_state(self):
+        if not self.state_path:
+            return
+        os.makedirs(os.path.dirname(self.state_path) or ".", exist_ok=True)
+        tmp = self.state_path + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump({"completed_officials": sorted(self.completed_officials)}, f, ensure_ascii=False)
+        os.replace(tmp, self.state_path)
+        self._state_dirty = False
+
     def cache_put(self, key, value):
         self.cache[key] = value
         self._dirty += 1
         if self._dirty >= CACHE_FLUSH_EVERY:
             self._save()
 
+    def is_official_completed(self, inst_code, year, pid):
+        return f"{inst_code}:{year}:{pid}" in self.completed_officials
+
+    def mark_official_completed(self, inst_code, year, pid):
+        key = f"{inst_code}:{year}:{pid}"
+        if key not in self.completed_officials:
+            self.completed_officials.add(key)
+            self._state_dirty = True
+
+    def cached_urls_for_official(self, inst_code, year, pid):
+        prefix = f"/instituciones/{inst_code}/audiencias/{year}/{pid}/"
+        return [
+            u for u, v in self.cache.items()
+            if prefix in u and isinstance(v, dict) and v.get("Identifier")
+        ]
+
     def flush(self):
         if self._dirty > 0:
             self._save()
+        if getattr(self, "_state_dirty", False):
+            self._save_state()
 
     def _pace(self):
         """Smooth adaptive inter-request pacing. Counts time already spent
@@ -534,11 +579,26 @@ def _merge_officials(api_officials, web_officials):
     return merged
 
 
+def _sanitize_excel_df(df):
+    """Strip XML 1.0 illegal control characters (e.g. \\x13) so openpyxl never
+    raises IllegalCharacterError on stray control bytes in scraped text."""
+    cleaned = df.copy()
+    for col in cleaned.columns:
+        if cleaned[col].dtype == object:
+            cleaned[col] = cleaned[col].map(
+                lambda v: _EXCEL_ILLEGAL_RE.sub("", v) if isinstance(v, str) else v
+            )
+    return cleaned
+
+
 def _meeting_links(browser, inst_code, pasivo_id, year, listing_url=None,
-                   known_urls=None, max_pages=120):
+                   known_urls=None, incremental=False, max_pages=120):
     """Yield detail-page URLs for one official's meetings in the given year.
-    Uses pagination detection (_has_next_page) so we never fetch an empty N+1
-    page, and unions with known infolobby.cl URLs for 100% completeness."""
+    - Uses pagination detection (_has_next_page) so we never fetch an empty N+1 page.
+    - When `incremental=True` (official already completed a full crawl in a prior
+      run), stops paginating as soon as an entire page consists of already-cached
+      meetings (listings are date-DESC), then unions all cached + infolobby URLs
+      so monthly re-runs only fetch new meetings with zero data loss."""
     base = listing_url or f"{LEYLOBBY}/instituciones/{inst_code}/cargos-pasivos/{pasivo_id}/audiencias"
     seen = set()
     sep = "&" if "?" in base else "?"
@@ -550,6 +610,7 @@ def _meeting_links(browser, inst_code, pasivo_id, year, listing_url=None,
         soup = BeautifulSoup(html, "html.parser")
         tbl = soup.find("table"); rows = tbl.find_all("tr") if tbl else []
         page_years, found = [], 0
+        year_found, new_on_page = 0, 0
         for tr in rows:
             for a in tr.find_all("a", href=True):
                 durl = urljoin(LEYLOBBY, a["href"])
@@ -561,17 +622,31 @@ def _meeting_links(browser, inst_code, pasivo_id, year, listing_url=None,
                 yr = int(m.group(1)) if m else None
                 if yr is not None:
                     page_years.append(yr)
-                if yr == year and durl not in seen:
-                    seen.add(durl); yield durl
+                if yr == year:
+                    year_found += 1
+                    cached_entry = browser.cache.get(durl)
+                    if not (isinstance(cached_entry, dict) and cached_entry.get("Identifier")):
+                        new_on_page += 1
+                    if durl not in seen:
+                        seen.add(durl); yield durl
                 break
         if found == 0:
             break
         if page_years and max(page_years) < year:
             break
+        if incremental and year_found > 0 and new_on_page == 0:
+            break
         if not _has_next_page(soup, page):
             break
 
-    # Union with deterministic URLs from infolobby.cl in case any were missed
+    # Union with all previously cached URLs for this official/year (preserves
+    # older pages skipped during incremental early-stop) + infolobby.cl URLs.
+    cached_fn = getattr(browser, "cached_urls_for_official", None)
+    if callable(cached_fn):
+        for durl in cached_fn(inst_code, year, pasivo_id):
+            if durl not in seen:
+                seen.add(durl); yield durl
+
     for durl in (known_urls or ()):
         if durl not in seen:
             seen.add(durl); yield durl
@@ -674,6 +749,16 @@ def scrape_data(years=None, institutions=None,
                       inst_code=inst_code, year=year, officials=len(officials),
                       api_count=api_count)
 
+                out_dir = f"output/{year}/scraped_data"
+                out_file = f"{out_dir}/{inst_name} {year}.xlsx"
+                # If a complete Excel already exists for this institution/year,
+                # any official already present in detail.json has completed a full
+                # prior crawl and can safely use incremental early-stop.
+                if os.path.exists(out_file):
+                    for pid in officials:
+                        if browser.cached_urls_for_official(inst_code, year, pid):
+                            browser.mark_official_completed(inst_code, year, pid)
+
                 base_rows, seen = [], set()
                 try:
                     for n, (pid, meta) in enumerate(officials.items(), 1):
@@ -681,10 +766,13 @@ def scrape_data(years=None, institutions=None,
                               name=meta["name"], meetings=len(base_rows))
                         if limit and len(base_rows) >= limit:
                             break
+                        inc = browser.is_official_completed(inst_code, year, pid)
+                        hit_limit = False
                         for durl in _meeting_links(
                             browser, inst_code, pid, year,
                             listing_url=meta.get("listing_url"),
                             known_urls=known_urls.get(pid),
+                            incremental=inc,
                         ):
                             if durl in seen:
                                 continue
@@ -694,7 +782,10 @@ def scrape_data(years=None, institutions=None,
                                 base_rows.append(r)
                                 _emit(reporter, "on_meeting", scraped=len(base_rows))
                             if limit and len(base_rows) >= limit:
+                                hit_limit = True
                                 break
+                        if not hit_limit and not limit:
+                            browser.mark_official_completed(inst_code, year, pid)
                         log.info("  [%s/%s] %s | meetings so far: %s",
                                  n, len(officials), meta["name"][:30], len(base_rows))
                 except _Aborted:
@@ -714,10 +805,10 @@ def scrape_data(years=None, institutions=None,
                 else:
                     df = pd.DataFrame(columns=FINAL_COLUMNS)
 
-                out_dir = f"output/{year}/scraped_data"
                 os.makedirs(out_dir, exist_ok=True)
-                out_file = f"{out_dir}/{inst_name} {year}.xlsx"
-                df.to_excel(out_file, index=False)
+                tmp_xlsx = out_file + ".tmp.xlsx"
+                _sanitize_excel_df(df).to_excel(tmp_xlsx, index=False)
+                os.replace(tmp_xlsx, out_file)
                 log.info("wrote %s (%s rows; %s meetings; API expected %s; stats=%s)",
                          out_file, len(df), len(base_rows), api_count, browser.stats)
                 _emit(reporter, "on_institution_done", inst_name=inst_name,
