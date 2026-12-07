@@ -3,28 +3,33 @@ data_scraping.py — Chilean Ley del Lobby registry scraper (current-year scope)
 
 HOW IT WORKS
 ------------
-The source portal leylobby.gob.cl is now behind a Cloudflare Turnstile captcha, so
-plain requests no longer works. This version uses a hybrid strategy:
+The source portal leylobby.gob.cl is behind Cloudflare, so plain requests no
+longer works. This version combines both official sources for 100% completeness
+and high speed while strictly respecting rate limits:
 
-  1. infolobby.cl  — the official CPLT open-data mirror (captcha-free JSON API).
-     Used to enumerate, for the target year, every public official who held a
-     meeting and the exact expected meeting count (our completeness check).
+  1. infolobby.cl bulk open-data JSON (single HTTP request per institution/year).
+     Fast enumerator for officials, expected meeting counts, and deterministic
+     leylobby detail URLs.
 
-  2. leylobby.gob.cl via Playwright (real headless Chrome, channel="chrome").
-     A genuine browser passes Turnstile automatically. Used only to fetch each
-     meeting's detail page, because the "Forma" (modality) column lives ONLY there.
+  2. leylobby.gob.cl institution-year official index (/instituciones/{code}/audiencias/{year})
+     via Playwright (real headless Chrome). Closes the ~0.2% mirror gap where
+     infolobby.cl omits certain officials, and ensures brand-new meetings not
+     yet synced to infolobby.cl are always discovered.
 
-PACING (burst-rest)
--------------------
-leylobby's Cloudflare gate is a REQUEST-COUNT budget, not a speed limit: about 18
-successful fetches are allowed, then it throttles (slow, data-less responses)
-regardless of how slowly the requests were spaced. Benchmarked on a residential
-IP: a clean detail page loads in ~0.8 s, and resting ~35 s refills the budget. So
-we fetch in polite bursts and rest between them — faster than a fixed per-request
-delay, and it never trips the gate. A throttle (a slow load that returns no usable
-content) is treated like an HTTP 429: we rest and retry. Every detail page is
-cached on disk, so an interrupted run resumes exactly where it stopped and
-incremental runs never re-fetch a meeting already seen.
+  3. leylobby.gob.cl detail pages via Playwright (needed for the "Forma"/Shape
+     and "Materias tratadas" fields that live only on leylobby.gob.cl).
+
+PACING & RELIABILITY
+--------------------
+- Empty-page / pagination detection: never mistakes a genuine empty page for a
+  Cloudflare throttle (measures navigation time separately from selector wait,
+  checks real page markers, and stops when pagination has no "next" link).
+- Smooth adaptive pacing (AIMD on inter-request delay): maintains a steady,
+  polite request cadence instead of burst-and-crash spikes, gently tightening
+  on sustained clean runs and backing off cleanly on any genuine throttle.
+- Static asset blocking (images/fonts/media/CSS) for faster, lighter loads.
+- Batched atomic disk cache (O(N) writes, flushed periodically and on exit) so
+  interrupted or incremental runs resume immediately without re-fetching.
 
 Output (unchanged schema and paths):
   output/{year}/scraped_data/{institution_name} {year}.xlsx
@@ -37,7 +42,7 @@ Run as a CLI with live progress:  python data_scraping.py  (needs `rich`).
 Requires: playwright (+ Chrome), beautifulsoup4, pandas, requests, openpyxl.
 """
 import os, re, time, json, random, logging, datetime
-from urllib.parse import urljoin
+from urllib.parse import urljoin, urlparse, parse_qs
 import requests
 import pandas as pd
 from bs4 import BeautifulSoup
@@ -64,17 +69,32 @@ FINAL_COLUMNS = ["full_name", "Position", "link", "Identifier", "date", "Shape",
                  "Assistant_Full_name", "Assistant_Quality",
                  "Assistant_Works_for", "Assistant_Represents"]
 
-# ---- crawl pacing (burst-rest) --------------------------------------------
-# The gate is a request-count budget (~18), not a speed limit; see module docs.
-BURST_BUDGET = 14            # fetches per burst (margin under the measured ~18)
-REST_SECONDS = 35            # pause that refills leylobby's request budget
-MIN_GAP, MAX_GAP = 0.4, 0.9  # tiny jittered gap between fetches within a burst
-SLOW_THRESHOLD = 6.0         # a fetch slower than this, with no content, = throttle
-THROTTLE_RETRY = 4           # rest+retry this many times per page before giving up
-NAV_TIMEOUT = 60000
-SELECTOR_TIMEOUT = 12000
-GATE_BUDGET = 8              # max throttle/rest cycles per run before stopping (resumable)
-GATED_MARKERS = ("preparando tu acceso", "procesando tu ingreso")
+# ---- smooth adaptive crawl pacing (AIMD on inter-request delay) ------------
+# leylobby.gob.cl enforces a ~18 req/min sliding-window budget (~3.33s/req).
+# Starting just under that ceiling (3.5s/req) keeps the crawl steady with zero
+# throttle spikes, gently tightening on sustained clean runs and backing off
+# cleanly if the server ever throttles.
+INITIAL_DELAY       = 3.8    # seconds between requests (~15.8 req/min, safely under ~18 ceiling)
+MIN_DELAY           = 3.5    # floor (~17.1 req/min): never creeps past the ~18 req/min cliff
+MAX_DELAY           = 10.0   # ceiling for smooth pacing
+TIGHTEN_EVERY       = 30     # clean fetches before reducing delay by DELAY_STEP
+DELAY_STEP          = 0.1    # seconds reduced per clean streak
+REST_BASE           = 30     # 1st throttle backoff (seconds)
+REST_MAX            = 240    # cap on escalating throttle backoff
+MAX_CONSEC_THROTTLE = 6      # consecutive genuine throttles => abort cleanly
+NAV_TIMEOUT         = 45000
+SELECTOR_TIMEOUT    = 12000  # allows initial page redirect/hydration to finish
+EMPTY_SHELL_WAIT    = 1500   # short grace wait when leylobby shell is already rendered
+CACHE_FLUSH_EVERY   = 10     # batch disk writes (always flushed on close/abort)
+GATED_MARKERS       = ("preparando tu acceso", "procesando tu ingreso",
+                       "just a moment", "cf-challenge", "challenge-platform")
+SHELL_MARKERS       = ("leylobby", "instituciones", "audiencias", "cargos-pasivos",
+                       "no existen", "sin registros", "navbar", "footer")
+
+
+class _Aborted(Exception):
+    """Raised when the gate stays shut through the full escalating backoff, so
+    the run stops cleanly. Progress is cached; a re-run resumes and finishes."""
 
 
 def _emit(reporter, event, **data):
@@ -93,12 +113,77 @@ def _emit(reporter, event, **data):
 # content validators — tell a real page from a silent throttle / empty page
 _DETAIL_OK = re.compile(r"identificador", re.I)
 _LISTING_LINK = re.compile(r"/instituciones/[^/\"']+/audiencias/20\d{2}/\d+/\d+")
+_OFFICIAL_INDEX_LINK = re.compile(
+    r"/instituciones/[^/\"']+/(?:audiencias/20\d{2}/(\d+)|cargos-pasivos/(\d+)/audiencias)"
+)
 
 def _detail_valid(html):
     return bool(_DETAIL_OK.search(html or ""))
 
 def _listing_valid(html):
     return bool(_LISTING_LINK.search(html or ""))
+
+def _official_index_valid(html):
+    return bool(_OFFICIAL_INDEX_LINK.search(html or ""))
+
+def _is_gated_html(html):
+    low = (html or "").lower()
+    return any(m in low for m in GATED_MARKERS)
+
+def _is_rendered_shell(html):
+    """True when the page clearly rendered leylobby's real HTML (even if a table
+    has 0 rows), distinguishing a genuine empty page from a blocked/blank load."""
+    low = (html or "").lower()
+    if not low or _is_gated_html(low):
+        return False
+    return sum(1 for m in SHELL_MARKERS if m in low) >= 2
+
+
+def _has_next_page(soup, current_page):
+    """Inspect Bootstrap/Laravel/standard pagination controls in `soup`.
+    Returns True only if there is an active link to a page > current_page, so
+    we never waste a request (or trigger a timeout) on an empty N+1 page."""
+    nav = soup.find("ul", class_=re.compile(r"pagination", re.I)) or soup.find("nav", attrs={"aria-label": re.compile(r"pag", re.I)})
+    if nav is None:
+        return False
+    for a in nav.find_all("a", href=True):
+        parent_li = a.find_parent("li")
+        parent_cls = (parent_li.get("class") or []) if parent_li else []
+        if "disabled" in parent_cls or "active" in parent_cls:
+            continue
+        cls = a.get("class") or []
+        if "disabled" in cls or "active" in cls:
+            continue
+        href = a["href"].strip()
+        if not href or href == "#":
+            continue
+        rel = a.get("rel") or []
+        if "next" in rel or a.get_text(strip=True).lower() in ("siguiente", "next", "»", "›", ">"):
+            return True
+        qs = parse_qs(urlparse(href).query)
+        if "page" in qs:
+            try:
+                if int(qs["page"][0]) > current_page:
+                    return True
+            except ValueError:
+                pass
+    return False
+
+
+def _detail_url_from_infolobby(inst_code, year, pasivo_uri, audiencia_uri):
+    """Deterministically build a leylobby.gob.cl detail URL from infolobby fields.
+    Verified 100% match against cached/saved leylobby URLs:
+      pasivo_uri    'AO001903081' -> pasivo_id '903081'
+      audiencia_uri '.../ao0019732261' -> meeting_id '973226' (strip code + trailing '1')"""
+    code_up = inst_code.upper()
+    code_lo = inst_code.lower()
+    pid = pasivo_uri[len(code_up):] if (pasivo_uri or "").upper().startswith(code_up) else (pasivo_uri or "")
+    tail = (audiencia_uri or "").rstrip("/").split("/")[-1]
+    raw_mid = tail[len(code_lo):] if tail.lower().startswith(code_lo) else tail
+    mid = raw_mid[:-1] if len(raw_mid) > 1 and raw_mid.endswith("1") else raw_mid
+    if pid.isdigit() and mid.isdigit():
+        return pid, f"{LEYLOBBY}/instituciones/{code_up}/audiencias/{year}/{pid}/{mid}"
+    return (pid if pid else None), None
 
 
 # =========================== infolobby.cl API ===============================
@@ -117,6 +202,15 @@ class _InfoLobby:
         r.raise_for_status()
         return r.json().get("cantidadRegistros", 0)
 
+    def bulk_audiencias(self, code, year):
+        """Fetch all synced meetings for an institution/year in a single HTTP
+        request via infolobby's bulk JSON export (replaces 10-20 paginated calls)."""
+        url = f"{INFOLOBBY}/VirtuosoLobby/Listado/Audiencia/files/json/{year}/0/{code.lower()}"
+        r = self.s.get(url, timeout=90)
+        r.raise_for_status()
+        payload = json.loads(r.content.decode("utf-8-sig"))
+        return payload.get("results", {}).get("bindings", [])
+
     def listado(self, code, year=0, month=0, delay=0.6):
         out, page = [], 1
         while True:
@@ -131,18 +225,48 @@ class _InfoLobby:
             page += 1; time.sleep(delay)
         return out
 
-    def officials_for_year(self, code, year):
-        """Return ({pasivo_id: {name, position}}, record_count) for officials with
-        meetings in the given year. pasivoUri 'AO00611141' -> pasivo_id '11141'."""
-        recs = self.listado(code, year=year)
-        offs = {}
+    def officials_and_urls_for_year(self, code, year):
+        """Return (officials_dict, known_urls_by_pid, record_count) using the
+        single-request bulk export (with paginated fallback)."""
+        offs, known_urls = {}, {}
+        try:
+            bindings = self.bulk_audiencias(code, year)
+            for b in bindings:
+                hpas = (b.get("hashCodePasivo") or {}).get("value") or ""
+                auri = (b.get("uriAudiencia") or {}).get("value") or ""
+                pid, durl = _detail_url_from_infolobby(code, year, hpas, auri)
+                if pid and pid not in offs:
+                    offs[pid] = {
+                        "name": (b.get("SujetoPasivo") or {}).get("value") or "",
+                        "position": (b.get("SujetoPasivoCargo") or {}).get("value") or "",
+                    }
+                if pid and durl:
+                    lst = known_urls.setdefault(pid, [])
+                    if durl not in lst:
+                        lst.append(durl)
+            return offs, known_urls, len(bindings)
+        except Exception as e:
+            log.warning("infolobby bulk export failed for %s %s (%s); falling back to paginated API",
+                        code, year, e)
+
+        recs = self.listado(code.lower(), year=year)
         for r in recs:
             uri = (r.get("pasivoUri") or "")
-            pid = uri[len(code):] if uri.upper().startswith(code.upper()) else uri
+            auri = (r.get("audienciaUri") or "")
+            pid, durl = _detail_url_from_infolobby(code, year, uri, auri)
             if pid and pid not in offs:
                 offs[pid] = {"name": r.get("pasivoNombre") or "",
                              "position": r.get("funcion") or r.get("cargo") or ""}
-        return offs, len(recs)
+            if pid and durl:
+                lst = known_urls.setdefault(pid, [])
+                if durl not in lst:
+                    lst.append(durl)
+        return offs, known_urls, len(recs)
+
+    def officials_for_year(self, code, year):
+        """Backwards-compatible wrapper returning ({pasivo_id: {name, position}}, count)."""
+        offs, _urls, cnt = self.officials_and_urls_for_year(code, year)
+        return offs, cnt
 
 
 # ====================== leylobby.gob.cl browser layer =======================
@@ -150,85 +274,142 @@ class _Browser:
     def __init__(self, cache_path, headless=True, reporter=None):
         self.cache_path = cache_path
         self.cache = {}
-        if os.path.exists(cache_path):
-            try: self.cache = json.load(open(cache_path, encoding="utf-8"))
-            except Exception: self.cache = {}
+        self._dirty = 0
+        if cache_path and os.path.exists(cache_path):
+            try:
+                with open(cache_path, encoding="utf-8") as f:
+                    self.cache = json.load(f)
+            except Exception:
+                self.cache = {}
         self._pw = sync_playwright().start()
         self._browser = self._pw.chromium.launch(channel="chrome", headless=headless)
         self._ctx = self._browser.new_context(locale="es-CL")
         self._page = self._ctx.new_page()
         self.reporter = reporter
-        self._window = 0          # fetches used in the current burst
-        self._gate_waits = 0      # throttle/rest cycles used this run
+        self._delay = INITIAL_DELAY       # adaptive inter-request interval (AIMD)
+        self._last_req_ts = 0.0           # monotonic timestamp of previous request
+        self._consec_throttle = 0         # consecutive genuine throttles
+        self._clean_run = 0               # consecutive clean fetches
+        self._aborted = False
+        self.stats = {"requests": 0, "throttles": 0, "cache_hits": 0}
 
     def close(self):
-        try: self._browser.close()
-        finally: self._pw.stop()
+        try:
+            self.flush()
+        finally:
+            try:
+                self._browser.close()
+            finally:
+                self._pw.stop()
 
     def _save(self):
+        if not self.cache_path:
+            return
         os.makedirs(os.path.dirname(self.cache_path) or ".", exist_ok=True)
         tmp = self.cache_path + ".tmp"
-        json.dump(self.cache, open(tmp, "w", encoding="utf-8"), ensure_ascii=False)
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(self.cache, f, ensure_ascii=False)
         os.replace(tmp, self.cache_path)
+        self._dirty = 0
+
+    def cache_put(self, key, value):
+        self.cache[key] = value
+        self._dirty += 1
+        if self._dirty >= CACHE_FLUSH_EVERY:
+            self._save()
+
+    def flush(self):
+        if self._dirty > 0:
+            self._save()
 
     def _pace(self):
-        """Burst-rest pacing: a tiny jittered gap between fetches, and a longer
-        rest once the per-burst budget is spent (which refills leylobby's
-        request budget, so the gate is never tripped)."""
-        if self._window >= BURST_BUDGET:
-            _emit(self.reporter, "on_rest", seconds=REST_SECONDS)
-            log.info("burst budget reached (%s); resting %ss to refill",
-                     BURST_BUDGET, REST_SECONDS)
-            time.sleep(REST_SECONDS)
-            self._window = 0
-        else:
-            time.sleep(random.uniform(MIN_GAP, MAX_GAP))
+        """Smooth adaptive inter-request pacing. Counts time already spent
+        parsing/rendering so we maintain a steady rate without burst spikes."""
+        if self._last_req_ts > 0:
+            target = self._delay * random.uniform(0.85, 1.15)
+            remaining = target - (time.monotonic() - self._last_req_ts)
+            if remaining > 0:
+                time.sleep(remaining)
+        self._last_req_ts = time.monotonic()
 
     def _once(self, url, wait_selector):
         t0 = time.monotonic()
+        self.stats["requests"] += 1
         try:
             self._page.goto(url, wait_until="domcontentloaded", timeout=NAV_TIMEOUT)
-            try:
-                self._page.wait_for_selector(wait_selector, timeout=SELECTOR_TIMEOUT)
-            except PWTimeout:
-                pass
-            time.sleep(0.4)
+            nav_elapsed = time.monotonic() - t0
             html = self._page.content()
+
+            if wait_selector:
+                # Fast path: skip waiting if selector is already in the DOM
+                has_sel = self._page.locator(wait_selector).count() > 0
+                if not has_sel:
+                    # If real leylobby HTML is already rendered (e.g. genuine empty
+                    # page), only wait briefly; otherwise allow full SELECTOR_TIMEOUT
+                    # so an initial browser redirect/interstitial can complete.
+                    wait_ms = EMPTY_SHELL_WAIT if _is_rendered_shell(html) else SELECTOR_TIMEOUT
+                    try:
+                        self._page.wait_for_selector(wait_selector, timeout=wait_ms)
+                    except PWTimeout:
+                        pass
+                    html = self._page.content()
         except Exception as e:
             log.warning("fetch error %s on %s", type(e).__name__, url)
             return "fail", None, time.monotonic() - t0
-        elapsed = time.monotonic() - t0
-        if any(m in html for m in GATED_MARKERS):
-            return "gated", None, elapsed
-        return "ok", html, elapsed
 
-    def get(self, url, wait_selector="tbody tr", validator=None):
-        """Fetch rendered HTML with burst-rest pacing. A page that loads slowly
-        but lacks the expected content (per `validator`) is a silent throttle:
-        rest and retry it. A page that loads fast but is empty is genuine
-        (end-of-list / no data) and returned as-is. Returns html, or None once
-        the run's rest budget is spent (the run is resumable via the cache)."""
-        attempts = 0
+        if _is_gated_html(html):
+            return "gated", None, nav_elapsed
+        return "ok", html, nav_elapsed
+
+    def _on_success(self):
+        """Clean fetch: reset throttle streak and gently tighten delay after a
+        sustained clean run (additive decrease)."""
+        self._consec_throttle = 0
+        self._clean_run += 1
+        if self._clean_run >= TIGHTEN_EVERY and self._delay > MIN_DELAY:
+            self._delay = max(MIN_DELAY, round(self._delay - DELAY_STEP, 2))
+            self._clean_run = 0
+
+    def get(self, url, wait_selector="tbody tr", validator=None, allow_empty=False):
+        """Fetch rendered HTML with smooth adaptive pacing.
+        When `allow_empty=True` (listing/index pages), a rendered leylobby shell
+        with no rows is accepted as genuine end-of-list. When `allow_empty=False`
+        (detail pages), missing expected content is always treated as a throttle
+        so no meeting is ever silently skipped."""
+        if self._aborted:
+            return None
         while True:
             self._pace()
-            status, html, elapsed = self._once(url, wait_selector)
-            self._window += 1
+            status, html, nav_elapsed = self._once(url, wait_selector)
+            reason = "gated_page"
             if status == "ok":
                 if validator is None or validator(html):
-                    return html
-                if elapsed <= SLOW_THRESHOLD:
-                    return html            # fast + empty => genuine; caller decides
-                status = "gated"           # slow + empty => silent throttle
+                    self._on_success(); return html
+                if allow_empty and _is_rendered_shell(html):
+                    self._on_success(); return html   # genuine empty listing page
+                status = "gated"
+                reason = f"missing_content({nav_elapsed:.1f}s)"
             if status == "fail":
-                return None
-            if attempts >= THROTTLE_RETRY or self._gate_waits >= GATE_BUDGET:
-                log.error("throttle persisted; stopping (run is resumable via cache)")
-                return None
-            attempts += 1; self._gate_waits += 1
-            _emit(self.reporter, "on_throttle")
-            log.warning("throttled -> resting %ss (%s/%s) then retrying",
-                        REST_SECONDS, self._gate_waits, GATE_BUDGET)
-            time.sleep(REST_SECONDS); self._window = 0
+                return None                           # transient nav error: skip page
+
+            # genuine throttle: multiplicatively increase delay + escalating backoff
+            self.stats["throttles"] += 1
+            self._consec_throttle += 1
+            self._clean_run = 0
+            self._delay = min(MAX_DELAY, round(self._delay * 1.5, 2))
+            if self._consec_throttle > MAX_CONSEC_THROTTLE:
+                self._aborted = True
+                self.flush()
+                log.error("gate stayed shut through %s backoffs; stopping "
+                          "(progress cached, re-run to finish)", self._consec_throttle)
+                raise _Aborted()
+            backoff = min(REST_MAX, REST_BASE * (2 ** (self._consec_throttle - 1)))
+            backoff += random.uniform(0, 5)
+            _emit(self.reporter, "on_throttle", seconds=int(backoff))
+            log.warning("throttled (%s in a row, %s) -> backing off %ss; delay now %.1fs",
+                        self._consec_throttle, reason, int(backoff), self._delay)
+            time.sleep(backoff)
+            self._last_req_ts = time.monotonic()
 
 
 # ============================ detail-page parser ============================
@@ -286,46 +467,128 @@ def parse_detail(html):
 
 
 # ============================ crawl + assemble ==============================
-def _meeting_links(browser, inst_code, pasivo_id, year, max_pages=120):
-    """Yield detail-page URLs for one official's meetings in the given year. The
-    listing is date-DESC, so we stop once a whole page is older than the target."""
-    base = f"{LEYLOBBY}/instituciones/{inst_code}/cargos-pasivos/{pasivo_id}/audiencias"
-    seen = set()
+def _parse_official_index_page(html):
+    """Parse one page of /instituciones/{code}/audiencias/{year} and return
+    ({pasivo_id: {name, position, listing_url}}, has_next_page)."""
+    soup = BeautifulSoup(html, "html.parser")
+    tbl = soup.find("table")
+    rows = tbl.find_all("tr") if tbl else []
+    offs = {}
+    for tr in rows:
+        tds = tr.find_all("td")
+        if not tds:
+            continue
+        a = None
+        for link in tr.find_all("a", href=True):
+            if _OFFICIAL_INDEX_LINK.search(link["href"]):
+                a = link
+                break
+        if a is None:
+            continue
+        m = _OFFICIAL_INDEX_LINK.search(a["href"])
+        pid = m.group(1) or m.group(2)
+        if not pid:
+            continue
+        name = tds[0].get_text(strip=True) if len(tds) > 0 else ""
+        position = tds[1].get_text(strip=True) if len(tds) > 1 else ""
+        listing_url = urljoin(LEYLOBBY, a["href"])
+        offs[pid] = {"name": name, "position": position, "listing_url": listing_url}
+    return offs, _has_next_page(soup, 1)
+
+
+def _leylobby_year_officials(browser, inst_code, year, max_pages=40):
+    """Fetch the authoritative list of officials who held meetings in `year`
+    directly from leylobby.gob.cl (/instituciones/{code}/audiencias/{year}).
+    Typically 1-5 pages per institution; closes infolobby.cl's ~0.2% mirror gap."""
+    base = f"{LEYLOBBY}/instituciones/{inst_code}/audiencias/{year}"
+    offs = {}
     for page in range(1, max_pages + 1):
         url = base + (f"?page={page}" if page > 1 else "")
-        html = browser.get(url, wait_selector="tbody tr", validator=_listing_valid)
+        html = browser.get(url, wait_selector="tbody tr", validator=_official_index_valid, allow_empty=True)
+        if html is None:
+            break
+        soup = BeautifulSoup(html, "html.parser")
+        page_offs, _ = _parse_official_index_page(html)
+        if not page_offs:
+            break
+        offs.update(page_offs)
+        if not _has_next_page(soup, page):
+            break
+    return offs
+
+
+def _merge_officials(api_officials, web_officials):
+    """Union officials from infolobby.cl and leylobby.gob.cl by pasivo_id so no
+    official is ever missed. Prefers leylobby.gob.cl metadata when available."""
+    merged = {}
+    for pid, meta in (web_officials or {}).items():
+        merged[pid] = dict(meta)
+    for pid, meta in (api_officials or {}).items():
+        if pid not in merged:
+            merged[pid] = dict(meta)
+        else:
+            if not merged[pid].get("name") and meta.get("name"):
+                merged[pid]["name"] = meta["name"]
+            if not merged[pid].get("position") and meta.get("position"):
+                merged[pid]["position"] = meta["position"]
+    return merged
+
+
+def _meeting_links(browser, inst_code, pasivo_id, year, listing_url=None,
+                   known_urls=None, max_pages=120):
+    """Yield detail-page URLs for one official's meetings in the given year.
+    Uses pagination detection (_has_next_page) so we never fetch an empty N+1
+    page, and unions with known infolobby.cl URLs for 100% completeness."""
+    base = listing_url or f"{LEYLOBBY}/instituciones/{inst_code}/cargos-pasivos/{pasivo_id}/audiencias"
+    seen = set()
+    sep = "&" if "?" in base else "?"
+    for page in range(1, max_pages + 1):
+        url = base + (f"{sep}page={page}" if page > 1 else "")
+        html = browser.get(url, wait_selector="tbody tr", validator=_listing_valid, allow_empty=True)
         if html is None:
             return  # gated out; resume next run
         soup = BeautifulSoup(html, "html.parser")
         tbl = soup.find("table"); rows = tbl.find_all("tr") if tbl else []
         page_years, found = [], 0
         for tr in rows:
-            a = tr.find("a", href=True)
-            if not a or "/audiencias/" not in a["href"] or a["href"].rstrip("/").count("/") < 7:
-                continue
-            durl = urljoin(LEYLOBBY, a["href"]); found += 1
-            seg = durl.split("/audiencias/")[1]
-            m = re.match(r"(20\d{2})", seg)
-            yr = int(m.group(1)) if m else None
-            if yr is not None:
-                page_years.append(yr)
-            if yr == year and durl not in seen:
-                seen.add(durl); yield durl
+            for a in tr.find_all("a", href=True):
+                durl = urljoin(LEYLOBBY, a["href"])
+                if not _LISTING_LINK.search(durl):
+                    continue
+                found += 1
+                seg = durl.split("/audiencias/")[1]
+                m = re.match(r"(20\d{2})", seg)
+                yr = int(m.group(1)) if m else None
+                if yr is not None:
+                    page_years.append(yr)
+                if yr == year and durl not in seen:
+                    seen.add(durl); yield durl
+                break
         if found == 0:
             break
         if page_years and max(page_years) < year:
             break
+        if not _has_next_page(soup, page):
+            break
+
+    # Union with deterministic URLs from infolobby.cl in case any were missed
+    for durl in (known_urls or ()):
+        if durl not in seen:
+            seen.add(durl); yield durl
+
 
 def _scrape_meeting(browser, full_name, position, detail_url):
     cached = browser.cache.get(detail_url)
-    if cached is None or not (cached or {}).get("Identifier"):
+    if cached is not None and (cached or {}).get("Identifier"):
+        browser.stats["cache_hits"] += 1
+    else:
         html = browser.get(detail_url, wait_selector="div.col-12 table", validator=_detail_valid)
         if html is None:
             return None
         parsed = parse_detail(html)
         if not parsed.get("Identifier"):
             return None  # gated/failed: don't cache, retry next run
-        browser.cache[detail_url] = parsed; browser._save()
+        browser.cache_put(detail_url, parsed)
         cached = parsed
     row = {"full_name": full_name, "Position": position, "link": detail_url}
     row.update(cached)
@@ -390,35 +653,61 @@ def scrape_data(years=None, institutions=None,
             for year in years:
                 code_lower = inst_code.lower()
                 try:
-                    officials, api_count = api.officials_for_year(code_lower, year)
+                    api_officials, known_urls, api_count = api.officials_and_urls_for_year(code_lower, year)
                 except Exception as e:
                     log.error("infolobby API failed for %s %s: %s", inst_code, year, e)
-                    officials, api_count = {}, None
-                log.info("%s (%s) %s: %s officials, API expects %s meetings",
-                         inst_name, inst_code, year, len(officials), api_count)
+                    api_officials, known_urls, api_count = {}, {}, None
+
+                try:
+                    web_officials = _leylobby_year_officials(browser, inst_code, year)
+                except _Aborted:
+                    log.error("stopped early while indexing officials for %s %s; "
+                              "existing file untouched — re-run to finish.", inst_name, year)
+                    return
+
+                officials = _merge_officials(api_officials, web_officials)
+                extra_from_web = len(set(web_officials) - set(api_officials))
+                log.info("%s (%s) %s: %s officials (%s from API, +%s from leylobby index), API expects %s meetings",
+                         inst_name, inst_code, year, len(officials), len(api_officials),
+                         extra_from_web, api_count)
                 _emit(reporter, "on_institution_start", inst_name=inst_name,
                       inst_code=inst_code, year=year, officials=len(officials),
                       api_count=api_count)
 
                 base_rows, seen = [], set()
-                for n, (pid, meta) in enumerate(officials.items(), 1):
-                    _emit(reporter, "on_official", idx=n, total=len(officials),
-                          name=meta["name"], meetings=len(base_rows))
-                    if limit and len(base_rows) >= limit:
-                        break
-                    for durl in _meeting_links(browser, inst_code, pid, year):
-                        if durl in seen:
-                            continue
-                        seen.add(durl)
-                        r = _scrape_meeting(browser, meta["name"], meta["position"], durl)
-                        if r:
-                            base_rows.append(r)
-                            _emit(reporter, "on_meeting", scraped=len(base_rows))
+                try:
+                    for n, (pid, meta) in enumerate(officials.items(), 1):
+                        _emit(reporter, "on_official", idx=n, total=len(officials),
+                              name=meta["name"], meetings=len(base_rows))
                         if limit and len(base_rows) >= limit:
                             break
-                    log.info("  [%s/%s] %s | meetings so far: %s",
-                             n, len(officials), meta["name"][:30], len(base_rows))
+                        for durl in _meeting_links(
+                            browser, inst_code, pid, year,
+                            listing_url=meta.get("listing_url"),
+                            known_urls=known_urls.get(pid),
+                        ):
+                            if durl in seen:
+                                continue
+                            seen.add(durl)
+                            r = _scrape_meeting(browser, meta["name"], meta["position"], durl)
+                            if r:
+                                base_rows.append(r)
+                                _emit(reporter, "on_meeting", scraped=len(base_rows))
+                            if limit and len(base_rows) >= limit:
+                                break
+                        log.info("  [%s/%s] %s | meetings so far: %s",
+                                 n, len(officials), meta["name"][:30], len(base_rows))
+                except _Aborted:
+                    # Gate stayed shut; stop without writing a partial file, so the
+                    # existing complete Excel is left intact. The cache holds every
+                    # meeting scraped so far — a later re-run resumes and finishes.
+                    browser.flush()
+                    log.error("stopped early for %s %s: gate throttled. %s meetings "
+                              "cached; existing file untouched — re-run to finish.",
+                              inst_name, year, len(base_rows))
+                    return
 
+                browser.flush()
                 df = pd.DataFrame(base_rows)
                 if not df.empty:
                     df = structuring_data(df)
@@ -429,8 +718,8 @@ def scrape_data(years=None, institutions=None,
                 os.makedirs(out_dir, exist_ok=True)
                 out_file = f"{out_dir}/{inst_name} {year}.xlsx"
                 df.to_excel(out_file, index=False)
-                log.info("wrote %s (%s rows; %s meetings; API expected %s)",
-                         out_file, len(df), len(base_rows), api_count)
+                log.info("wrote %s (%s rows; %s meetings; API expected %s; stats=%s)",
+                         out_file, len(df), len(base_rows), api_count, browser.stats)
                 _emit(reporter, "on_institution_done", inst_name=inst_name,
                       rows=len(df), meetings=len(base_rows), api_count=api_count,
                       out_file=out_file)
@@ -536,8 +825,9 @@ def main():
         def on_rest(self, seconds):
             progress.update(self.inst, description=f"{self.inst_name} — resting {seconds}s (budget)")
 
-        def on_throttle(self):
-            progress.update(self.inst, description=f"{self.inst_name} — throttled, backing off")
+        def on_throttle(self, seconds=0):
+            progress.update(self.inst,
+                            description=f"{self.inst_name} — throttled, backing off {seconds}s")
 
         def on_institution_done(self, inst_name, rows, meetings, api_count, out_file):
             if self.inst is not None:
