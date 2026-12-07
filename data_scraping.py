@@ -14,11 +14,17 @@ plain requests no longer works. This version uses a hybrid strategy:
      A genuine browser passes Turnstile automatically. Used only to fetch each
      meeting's detail page, because the "Forma" (modality) column lives ONLY there.
 
-Cloudflare rate-limits sustained fetching, so the crawl runs at a deliberately
-slow, randomized pace to stay under the threshold, and if a gate ever appears it
-backs off like an HTTP 429 Retry-After and resumes. Every detail page is cached on
-disk, so an interrupted run resumes exactly where it stopped and incremental runs
-never re-fetch a meeting already seen.
+PACING (burst-rest)
+-------------------
+leylobby's Cloudflare gate is a REQUEST-COUNT budget, not a speed limit: about 18
+successful fetches are allowed, then it throttles (slow, data-less responses)
+regardless of how slowly the requests were spaced. Benchmarked on a residential
+IP: a clean detail page loads in ~0.8 s, and resting ~35 s refills the budget. So
+we fetch in polite bursts and rest between them — faster than a fixed per-request
+delay, and it never trips the gate. A throttle (a slow load that returns no usable
+content) is treated like an HTTP 429: we rest and retry. Every detail page is
+cached on disk, so an interrupted run resumes exactly where it stopped and
+incremental runs never re-fetch a meeting already seen.
 
 Output (unchanged schema and paths):
   output/{year}/scraped_data/{institution_name} {year}.xlsx
@@ -27,6 +33,7 @@ Columns: full_name, Position, link, Identifier, date, Shape, Place, Duration,
          Assistant_Works_for, Assistant_Represents
 
 Public surface (unchanged): scrape_data(), structuring_data(df).
+Run as a CLI with live progress:  python data_scraping.py  (needs `rich`).
 Requires: playwright (+ Chrome), beautifulsoup4, pandas, requests, openpyxl.
 """
 import os, re, time, json, random, logging, datetime
@@ -57,13 +64,41 @@ FINAL_COLUMNS = ["full_name", "Position", "link", "Identifier", "date", "Shape",
                  "Assistant_Full_name", "Assistant_Quality",
                  "Assistant_Works_for", "Assistant_Represents"]
 
-# polite crawl pacing (seconds between leylobby requests) and gate backoff
-MIN_DELAY, MAX_DELAY = 7.0, 13.0
+# ---- crawl pacing (burst-rest) --------------------------------------------
+# The gate is a request-count budget (~18), not a speed limit; see module docs.
+BURST_BUDGET = 14            # fetches per burst (margin under the measured ~18)
+REST_SECONDS = 35            # pause that refills leylobby's request budget
+MIN_GAP, MAX_GAP = 0.4, 0.9  # tiny jittered gap between fetches within a burst
+SLOW_THRESHOLD = 6.0         # a fetch slower than this, with no content, = throttle
+THROTTLE_RETRY = 4           # rest+retry this many times per page before giving up
 NAV_TIMEOUT = 60000
 SELECTOR_TIMEOUT = 12000
-GATE_COOLDOWN = 240          # seconds to wait out a Cloudflare gate (Retry-After style)
-GATE_BUDGET = 8              # max gate waits per run before stopping (run is resumable)
+GATE_BUDGET = 8              # max throttle/rest cycles per run before stopping (resumable)
 GATED_MARKERS = ("preparando tu acceso", "procesando tu ingreso")
+
+
+def _emit(reporter, event, **data):
+    """Call reporter.<event>(**data) if the reporter defines it; never raises.
+    When reporter is None (e.g. the automation scripts) this is a no-op, so the
+    scraper's behaviour is completely unchanged without a CLI."""
+    if reporter is not None:
+        fn = getattr(reporter, event, None)
+        if callable(fn):
+            try:
+                fn(**data)
+            except Exception:
+                pass
+
+
+# content validators — tell a real page from a silent throttle / empty page
+_DETAIL_OK = re.compile(r"identificador", re.I)
+_LISTING_LINK = re.compile(r"/instituciones/[^/\"']+/audiencias/20\d{2}/\d+/\d+")
+
+def _detail_valid(html):
+    return bool(_DETAIL_OK.search(html or ""))
+
+def _listing_valid(html):
+    return bool(_LISTING_LINK.search(html or ""))
 
 
 # =========================== infolobby.cl API ===============================
@@ -112,7 +147,7 @@ class _InfoLobby:
 
 # ====================== leylobby.gob.cl browser layer =======================
 class _Browser:
-    def __init__(self, cache_path, headless=True):
+    def __init__(self, cache_path, headless=True, reporter=None):
         self.cache_path = cache_path
         self.cache = {}
         if os.path.exists(cache_path):
@@ -122,8 +157,9 @@ class _Browser:
         self._browser = self._pw.chromium.launch(channel="chrome", headless=headless)
         self._ctx = self._browser.new_context(locale="es-CL")
         self._page = self._ctx.new_page()
-        self._last = 0.0
-        self._gate_waits = 0
+        self.reporter = reporter
+        self._window = 0          # fetches used in the current burst
+        self._gate_waits = 0      # throttle/rest cycles used this run
 
     def close(self):
         try: self._browser.close()
@@ -135,15 +171,21 @@ class _Browser:
         json.dump(self.cache, open(tmp, "w", encoding="utf-8"), ensure_ascii=False)
         os.replace(tmp, self.cache_path)
 
-    def _wait(self):
-        gap = random.uniform(MIN_DELAY, MAX_DELAY)
-        dt = time.monotonic() - self._last
-        if dt < gap:
-            time.sleep(gap - dt)
-        self._last = time.monotonic()
+    def _pace(self):
+        """Burst-rest pacing: a tiny jittered gap between fetches, and a longer
+        rest once the per-burst budget is spent (which refills leylobby's
+        request budget, so the gate is never tripped)."""
+        if self._window >= BURST_BUDGET:
+            _emit(self.reporter, "on_rest", seconds=REST_SECONDS)
+            log.info("burst budget reached (%s); resting %ss to refill",
+                     BURST_BUDGET, REST_SECONDS)
+            time.sleep(REST_SECONDS)
+            self._window = 0
+        else:
+            time.sleep(random.uniform(MIN_GAP, MAX_GAP))
 
     def _once(self, url, wait_selector):
-        self._wait()
+        t0 = time.monotonic()
         try:
             self._page.goto(url, wait_until="domcontentloaded", timeout=NAV_TIMEOUT)
             try:
@@ -154,27 +196,39 @@ class _Browser:
             html = self._page.content()
         except Exception as e:
             log.warning("fetch error %s on %s", type(e).__name__, url)
-            return "fail", None
+            return "fail", None, time.monotonic() - t0
+        elapsed = time.monotonic() - t0
         if any(m in html for m in GATED_MARKERS):
-            return "gated", None
-        return "ok", html
+            return "gated", None, elapsed
+        return "ok", html, elapsed
 
-    def get(self, url, wait_selector="tbody tr"):
-        """Fetch rendered HTML, respecting Cloudflare by cooling down on a gate and
-        resuming. Returns html, or None once the run's gate budget is spent."""
+    def get(self, url, wait_selector="tbody tr", validator=None):
+        """Fetch rendered HTML with burst-rest pacing. A page that loads slowly
+        but lacks the expected content (per `validator`) is a silent throttle:
+        rest and retry it. A page that loads fast but is empty is genuine
+        (end-of-list / no data) and returned as-is. Returns html, or None once
+        the run's rest budget is spent (the run is resumable via the cache)."""
+        attempts = 0
         while True:
-            status, html = self._once(url, wait_selector)
+            self._pace()
+            status, html, elapsed = self._once(url, wait_selector)
+            self._window += 1
             if status == "ok":
-                return html
+                if validator is None or validator(html):
+                    return html
+                if elapsed <= SLOW_THRESHOLD:
+                    return html            # fast + empty => genuine; caller decides
+                status = "gated"           # slow + empty => silent throttle
             if status == "fail":
                 return None
-            if self._gate_waits >= GATE_BUDGET:
-                log.error("gate budget spent; stopping (run is resumable via cache)")
+            if attempts >= THROTTLE_RETRY or self._gate_waits >= GATE_BUDGET:
+                log.error("throttle persisted; stopping (run is resumable via cache)")
                 return None
-            self._gate_waits += 1
-            log.warning("Cloudflare gate -> waiting %ss (%s/%s) then resuming",
-                        GATE_COOLDOWN, self._gate_waits, GATE_BUDGET)
-            time.sleep(GATE_COOLDOWN)
+            attempts += 1; self._gate_waits += 1
+            _emit(self.reporter, "on_throttle")
+            log.warning("throttled -> resting %ss (%s/%s) then retrying",
+                        REST_SECONDS, self._gate_waits, GATE_BUDGET)
+            time.sleep(REST_SECONDS); self._window = 0
 
 
 # ============================ detail-page parser ============================
@@ -239,7 +293,7 @@ def _meeting_links(browser, inst_code, pasivo_id, year, max_pages=120):
     seen = set()
     for page in range(1, max_pages + 1):
         url = base + (f"?page={page}" if page > 1 else "")
-        html = browser.get(url, wait_selector="tbody tr")
+        html = browser.get(url, wait_selector="tbody tr", validator=_listing_valid)
         if html is None:
             return  # gated out; resume next run
         soup = BeautifulSoup(html, "html.parser")
@@ -265,7 +319,7 @@ def _meeting_links(browser, inst_code, pasivo_id, year, max_pages=120):
 def _scrape_meeting(browser, full_name, position, detail_url):
     cached = browser.cache.get(detail_url)
     if cached is None or not (cached or {}).get("Identifier"):
-        html = browser.get(detail_url, wait_selector="div.col-12 table")
+        html = browser.get(detail_url, wait_selector="div.col-12 table", validator=_detail_valid)
         if html is None:
             return None
         parsed = parse_detail(html)
@@ -311,20 +365,26 @@ def structuring_data(df):
     expanded_df = pd.DataFrame(expanded_rows)
     expanded_df = expanded_df[df.columns.tolist() + ["Assistant_Full_name", "Assistant_Quality",
                                                      "Assistant_Works_for", "Assistant_Represents"]]
-    expanded_df.drop(columns=[assistants_column], inplace=True)
+    expanded_df = expanded_df.drop(columns=[assistants_column])
     return expanded_df
 
 
 def scrape_data(years=None, institutions=None,
-                cache_path="output/leylobby_cache/detail.json", headless=True):
+                cache_path="output/leylobby_cache/detail.json", headless=True,
+                reporter=None, limit=0):
     """Scrape the 5 health institutions for the current year and write one Excel per
-    institution/year, preserving the original schema and output paths."""
+    institution/year, preserving the original schema and output paths.
+
+    reporter : optional object whose methods (on_institution_start, on_official,
+               on_meeting, on_rest, on_throttle, on_institution_done) receive
+               progress events; None (default) = silent, behaviour unchanged.
+    limit    : if >0, stop after this many meetings per institution (quick test)."""
     current_year = datetime.datetime.now().year
     years = years or [current_year]
     institutions = institutions or INSTITUTIONS
 
     api = _InfoLobby()
-    browser = _Browser(cache_path, headless=headless)
+    browser = _Browser(cache_path, headless=headless, reporter=reporter)
     try:
         for inst_code, inst_name in institutions.items():
             for year in years:
@@ -336,9 +396,16 @@ def scrape_data(years=None, institutions=None,
                     officials, api_count = {}, None
                 log.info("%s (%s) %s: %s officials, API expects %s meetings",
                          inst_name, inst_code, year, len(officials), api_count)
+                _emit(reporter, "on_institution_start", inst_name=inst_name,
+                      inst_code=inst_code, year=year, officials=len(officials),
+                      api_count=api_count)
 
                 base_rows, seen = [], set()
                 for n, (pid, meta) in enumerate(officials.items(), 1):
+                    _emit(reporter, "on_official", idx=n, total=len(officials),
+                          name=meta["name"], meetings=len(base_rows))
+                    if limit and len(base_rows) >= limit:
+                        break
                     for durl in _meeting_links(browser, inst_code, pid, year):
                         if durl in seen:
                             continue
@@ -346,8 +413,11 @@ def scrape_data(years=None, institutions=None,
                         r = _scrape_meeting(browser, meta["name"], meta["position"], durl)
                         if r:
                             base_rows.append(r)
+                            _emit(reporter, "on_meeting", scraped=len(base_rows))
+                        if limit and len(base_rows) >= limit:
+                            break
                     log.info("  [%s/%s] %s | meetings so far: %s",
-                             n, len(officials), meta["name"][:30], len(seen))
+                             n, len(officials), meta["name"][:30], len(base_rows))
 
                 df = pd.DataFrame(base_rows)
                 if not df.empty:
@@ -360,10 +430,136 @@ def scrape_data(years=None, institutions=None,
                 out_file = f"{out_dir}/{inst_name} {year}.xlsx"
                 df.to_excel(out_file, index=False)
                 log.info("wrote %s (%s rows; %s meetings; API expected %s)",
-                         out_file, len(df), len(seen), api_count)
+                         out_file, len(df), len(base_rows), api_count)
+                _emit(reporter, "on_institution_done", inst_name=inst_name,
+                      rows=len(df), meetings=len(base_rows), api_count=api_count,
+                      out_file=out_file)
     finally:
         browser.close()
 
 
-# To run the scraper, simply call the function:
-# scrape_data()
+# ================================= CLI ======================================
+def _select_institutions():
+    """Interactive numbered picker. Returns an ordered {code: name} dict.
+    Type space-separated numbers (e.g. '1 3 5'); press Enter alone for all five."""
+    items = list(INSTITUTIONS.items())   # fixed order: 1..5
+    print("\nSelect institutions (space-separated numbers, Enter = all):")
+    for i, (_code, name) in enumerate(items, 1):
+        print(f"  {i}. {name}")
+    while True:
+        try:
+            raw = input("> ").strip()
+        except EOFError:
+            raw = ""                       # non-interactive / piped: default to all
+        if not raw:
+            return dict(items)
+        try:
+            picks = [int(x) for x in raw.split()]
+        except ValueError:
+            print("  Type numbers 1-5 separated by spaces (or just Enter for all).")
+            continue
+        if picks and all(1 <= p <= len(items) for p in picks):
+            chosen = {}
+            for p in picks:                # dedupe, keep selection order
+                code, name = items[p - 1]
+                chosen[code] = name
+            return chosen
+        print(f"  Numbers must be between 1 and {len(items)}.")
+
+
+def main():
+    """Run the scraper interactively with a live `rich` progress display."""
+    import argparse
+    try:
+        from rich.console import Console
+        from rich.table import Table
+        from rich.progress import (Progress, SpinnerColumn, BarColumn, TextColumn,
+                                    MofNCompleteColumn, TimeElapsedColumn)
+    except ImportError:
+        print("This CLI needs the 'rich' package.  Install it with:\n"
+              "    pip install rich\n"
+              "(or: pip install -r requirements.txt)")
+        return
+
+    # Only hidden test helpers here; the real workflow is the interactive prompt.
+    ap = argparse.ArgumentParser(
+        description="Scrape Chilean Ley del Lobby meetings (interactive, current year).")
+    ap.add_argument("--year", type=int, default=datetime.datetime.now().year,
+                    help=argparse.SUPPRESS)
+    ap.add_argument("--limit", type=int, default=0, help=argparse.SUPPRESS)
+    args = ap.parse_args()
+
+    print(f"\nLey del Lobby scraper — year {args.year}")
+    insts = _select_institutions()
+
+    console = Console()
+    # Route the scraper's logging through rich so it can't shred the live
+    # progress bars. Hide routine INFO (the bars convey that), but keep throttle
+    # and error warnings — rendered cleanly above the bars via the same console.
+    import logging as _logging
+    from rich.logging import RichHandler
+    log.handlers.clear(); log.propagate = False
+    log.addHandler(RichHandler(console=console, show_path=False, markup=False,
+                               rich_tracebacks=False))
+    log.setLevel(_logging.WARNING)
+    summary = []  # (name, meetings, api_count, out_file)
+    progress = Progress(
+        SpinnerColumn(),
+        TextColumn("[bold]{task.description}"),
+        BarColumn(),
+        MofNCompleteColumn(),
+        TimeElapsedColumn(),
+        console=console,
+    )
+
+    class RichReporter:
+        def __init__(self):
+            self.overall = None
+            self.inst = None
+            self.inst_total = 1
+            self.inst_name = ""
+
+        def on_institution_start(self, inst_name, inst_code, year, officials, api_count):
+            self.inst_name = inst_name
+            self.inst_total = api_count or officials or 1
+            self.inst = progress.add_task(f"{inst_name} ({inst_code})", total=self.inst_total)
+
+        def on_official(self, idx, total, name, meetings):
+            progress.update(self.inst, description=f"{self.inst_name} — {name[:28]}")
+
+        def on_meeting(self, scraped):
+            # cap at the bar total so a few extra unsynced meetings don't overflow
+            progress.update(self.inst, completed=min(scraped, self.inst_total))
+
+        def on_rest(self, seconds):
+            progress.update(self.inst, description=f"{self.inst_name} — resting {seconds}s (budget)")
+
+        def on_throttle(self):
+            progress.update(self.inst, description=f"{self.inst_name} — throttled, backing off")
+
+        def on_institution_done(self, inst_name, rows, meetings, api_count, out_file):
+            if self.inst is not None:
+                progress.update(self.inst, completed=self.inst_total,
+                                description=f"{inst_name} ✓ ({meetings} meetings)")
+            progress.advance(self.overall)
+            summary.append((inst_name, meetings, api_count, out_file))
+
+    rep = RichReporter()
+    console.print(f"\n[bold]Scraping year {args.year}[/bold] — "
+                  f"{len(insts)} institution(s): {', '.join(insts.values())}"
+                  + (f"  [dim](limit {args.limit}/inst)[/dim]" if args.limit else ""))
+    with progress:
+        rep.overall = progress.add_task("All institutions", total=len(insts))
+        scrape_data(years=[args.year], institutions=insts, reporter=rep, limit=args.limit)
+
+    table = Table(title=f"Scrape summary — {args.year}")
+    table.add_column("Institution"); table.add_column("Meetings", justify="right")
+    table.add_column("API expected", justify="right"); table.add_column("Output file")
+    for name, meetings, api_count, out_file in summary:
+        table.add_row(name, str(meetings),
+                      "?" if api_count is None else str(api_count), out_file)
+    console.print(table)
+
+
+if __name__ == "__main__":
+    main()
