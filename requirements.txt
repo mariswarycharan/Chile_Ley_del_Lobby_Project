@@ -1,3 +1,5 @@
+--extra-index-url https://download.pytorch.org/whl/cpu
+torch
 streamlit==1.41.1
 google-generativeai==0.8.3
 python-dotenv==1.0.1

@@ -13,6 +13,8 @@ os.environ["KMP_DUPLICATE_LIB_OK"] = "TRUE"
 import hashlib
 import html
 import io
+import gc
+import uuid
 import math
 import re
 import tempfile
@@ -21,6 +23,7 @@ import unicodedata
 import warnings
 from collections import Counter, defaultdict
 from datetime import datetime
+from array import array  
 
 import gspread
 import numpy as np
@@ -80,6 +83,9 @@ RERANK_MAX_LENGTH = 512      # tokens per chunk seen by the re-ranker
 RERANK_WEIGHT = 1.5          # weight of the re-ranker vs. the retrieval fusion rank when blending
 RERANKER_CACHE_DIR = os.path.join(tempfile.gettempdir(), "flashrank_models")
 
+RERANK_BATCH_SIZE = 8 
+MAX_DISPLAYED_TURNS = 10 
+
 # ── Embeddings / language ───────────────────────────────────────────────────
 EMBEDDING_MODEL_NAME = "intfloat/multilingual-e5-small"
 RESPONSE_LANGUAGE = "Spanish (español)"
@@ -89,6 +95,10 @@ GOOGLE_SHEET_SCOPES = [
     "https://www.googleapis.com/auth/spreadsheets",
     "https://www.googleapis.com/auth/drive",
 ]
+
+os.environ["OMP_NUM_THREADS"] = "1"
+os.environ["TOKENIZERS_PARALLELISM"] = "false"
+
 
 # =============================================================================
 #  PROMPTS
@@ -504,33 +514,34 @@ def doc_key(doc) -> str:
 def content_key(content: str) -> str:
     return hashlib.md5(content.encode("utf-8")).hexdigest()
 
-
 class SimpleBM25:
-    """Small dependency-free BM25 (Okapi) with an inverted index."""
-
     def __init__(self, tokenized_docs, k1=1.5, b=0.75):
         self.k1, self.b = k1, b
         self.n = len(tokenized_docs)
         self.doc_len = np.array([len(d) for d in tokenized_docs], dtype=float)
         self.avgdl = float(self.doc_len.mean()) if self.n else 1.0
-        self.postings = defaultdict(list)
+        self.postings = {}
         for i, toks in enumerate(tokenized_docs):
             for term, tf in Counter(toks).items():
-                self.postings[term].append((i, tf))
+                if term not in self.postings:
+                    self.postings[term] = (array("i"), array("f"))
+                self.postings[term][0].append(i)
+                self.postings[term][1].append(tf)
         self.idf = {
-            t: math.log(1 + (self.n - len(p) + 0.5) / (len(p) + 0.5)) for t, p in self.postings.items()
+            t: math.log(1 + (self.n - len(ids) + 0.5) / (len(ids) + 0.5))
+            for t, (ids, _) in self.postings.items()
         }
 
     def get_scores(self, query_tokens):
         scores = np.zeros(self.n)
         for term in set(query_tokens):
-            plist = self.postings.get(term)
-            if not plist:
+            p = self.postings.get(term)
+            if p is None:
                 continue
-            idf = self.idf[term]
-            for i, tf in plist:
-                denom = tf + self.k1 * (1 - self.b + self.b * self.doc_len[i] / self.avgdl)
-                scores[i] += idf * tf * (self.k1 + 1) / denom
+            ids = np.frombuffer(p[0], dtype=np.int32)
+            tfs = np.frombuffer(p[1], dtype=np.float32).astype(np.float64)
+            denom = tfs + self.k1 * (1 - self.b + self.b * self.doc_len[ids] / self.avgdl)
+            scores[ids] += self.idf[term] * tfs * (self.k1 + 1) / denom
         return scores
 
 
@@ -548,7 +559,7 @@ class KeywordIndex:
         return [int(i) for i in top if scores[i] > 0]
 
 
-@st.cache_resource(show_spinner="Loading knowledge base...")
+@st.cache_resource(show_spinner="Loading knowledge base...", max_entries=1)
 def _load_faiss_cached(db_path):
     return FAISS.load_local(db_path, embeddings, allow_dangerous_deserialization=True)
 
@@ -561,7 +572,8 @@ def load_database(db_name):
         return None
 
 
-@st.cache_resource(show_spinner="Building keyword index...")
+
+@st.cache_resource(show_spinner="Building keyword index...", max_entries=1)
 def load_keyword_index(db_path):
     store = _load_faiss_cached(db_path)
     docs = list(store.docstore._dict.values())
@@ -586,9 +598,14 @@ def _rrf_fuse(ranked_lists):
 
 def _rerank_scores(ranker, query, keys, doc_map):
     from flashrank import RerankRequest
-    passages = [{"id": i, "text": doc_map[k].page_content} for i, k in enumerate(keys)]
-    results = ranker.rerank(RerankRequest(query=query, passages=passages))
-    return {keys[int(r["id"])]: float(r["score"]) for r in results}
+    scores = {}
+    for start in range(0, len(keys), RERANK_BATCH_SIZE):
+        batch = keys[start:start + RERANK_BATCH_SIZE]
+        passages = [{"id": start + j, "text": doc_map[k].page_content}
+                    for j, k in enumerate(batch)]
+        for r in ranker.rerank(RerankRequest(query=query, passages=passages)):
+            scores[keys[int(r["id"])]] = float(r["score"])
+    return scores
 
 
 def retrieve_documents(vector_store, keyword_index, ranker, original_query, search_query):
@@ -799,6 +816,7 @@ def user_input(user_question, chains, department, year):
 
     st.session_state.chat_history.append(HumanMessage(content=user_question))
     st.session_state.chat_history.append(AIMessage(content=response["answer"]))
+    st.session_state.chat_history = st.session_state.chat_history[-max(2 * HISTORY_TURNS, 2):]
 
     return response, total_input_tokens, total_output_tokens
 
@@ -933,40 +951,40 @@ if choice != "Home":
         st.session_state.chat_history = []
         st.session_state.qa_records = []
         st.session_state.Department = choice
-
+        gc.collect()
+        
     vector_store = load_database(db_name)
 
     if vector_store:
         keyword_index = load_keyword_index(db_name) if ENABLE_HYBRID_SEARCH else None
 
-        chains = [
-            (label, get_conversational_chain(vector_store, llm, keyword_index, reranker))
-            for label, llm in llm_candidates
-        ]
-
         st.title(f"AI Chatbot - {choice}")
 
         # ── Render every past turn: message + expanders + export button ──
         for i, record in enumerate(st.session_state.qa_records):
+            uid = record["uid"]
+            is_latest = (i == len(st.session_state.qa_records) - 1)
+
             st.chat_message("user").markdown(record["question"])
             with st.chat_message("assistant"):
                 st.markdown(record["answer"])
 
-                # ── 1) See relevant documents (full width) ──────
-                with st.expander("See relevant documents"):
-                    container = st.container(border=True, height=500)
-                    for idx, doc in enumerate(record["docs"]):
-                        tag = "  ✅ used for the answer" if doc.get("used_in_answer") else ""
-                        container.success(f"Meeting : {idx + 1}{tag}")
-                        container.markdown(f"**Distance Score:** {fmt_score(doc.get('score'))}")
-                        container.markdown(doc["content"])
-                        container.markdown("---")
+                show_details = is_latest or st.checkbox(
+                    "📂 Show relevant documents & raw data", key=f"details_{uid}"
+                )
+                if show_details:
+                    with st.expander("See relevant documents"):
+                        container = st.container(border=True, height=500)
+                        for idx, doc in enumerate(record["docs"]):
+                            tag = "  ✅ used for the answer" if doc.get("used_in_answer") else ""
+                            container.success(f"Meeting : {idx + 1}{tag}")
+                            container.markdown(f"**Distance Score:** {fmt_score(doc.get('score'))}")
+                            container.markdown(doc["content"])
+                            container.markdown("---")
 
-                # ── 2) See relevant raw data (full width) ───────
-                with st.expander("See relevant raw data"):
-                    display_meetings_as_table(record["docs"])
+                    with st.expander("See relevant raw data"):
+                        display_meetings_as_table(record["docs"])
 
-                # ── 3) Export as PDF ─────────────────────────────
                 if "pdf" not in record:
                     record["pdf"] = generate_pdf_report(
                         record["question"], record["answer"], record["docs"],
@@ -977,12 +995,18 @@ if choice != "Home":
                     data=record["pdf"],
                     file_name=f"chat_export_{i + 1}_{datetime.now().strftime('%Y%m%d_%H%M%S')}.pdf",
                     mime="application/pdf",
-                    key=f"export_pdf_{i}",
-                )
+                    key=f"export_pdf_{uid}",
+                )        
 
         # ── Handle new question ──
         if prompt := st.chat_input("Ask your question here..."):
             st.chat_message("user").markdown(prompt)
+
+            chains = [
+                (label, get_conversational_chain(vector_store, llm, keyword_index, reranker))
+                for label, llm in llm_candidates
+            ]
+
             try:
                 with st.spinner("Generating response..."):
                     response, input_tokens, output_tokens = user_input(
@@ -1002,12 +1026,15 @@ if choice != "Home":
             )
 
             st.session_state.qa_records.append({
+                "uid": uuid.uuid4().hex,
                 "question": prompt,
                 "answer": output_generated_text,
                 "docs": relevant_docs,
                 "input_tokens": input_tokens,
                 "output_tokens": output_tokens,
             })
+            st.session_state.qa_records = st.session_state.qa_records[-MAX_DISPLAYED_TURNS:]
+            gc.collect()
 
             threading.Thread(
                 target=save_to_excel,
