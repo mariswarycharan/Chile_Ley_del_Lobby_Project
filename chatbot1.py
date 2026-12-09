@@ -807,33 +807,35 @@ def user_input(user_question, chains, department, year):
 #  RAW-DATA TABLE (unchanged logic)
 # =============================================================================
 def extract_meeting_details(text: str) -> pd.DataFrame:
+
     meeting_pattern = re.compile(
-        r"On\s+(.+?)\s+at\s+(.+?),\s+(.+?),\s+the\s+(.+?),\s+attended\s+a\s+(.+?)\s+meeting\s+via\s+(.+?)\.\s*"
-        r"The meeting lasted\s+(.+?)\s+and\s+focused\s+on\s+the\s+(.+?)\.\s*"
-        r"\*\*Purpose:\*\*\s*(.+?)\.\s*"
-        r"\*\*Participants:\*\*\s*The meeting included:\s*(.+?)\s*"
-        r"\*\*Key Details:\*\*\s*Meeting Identifier:\s*(.+?)\s*"
-        r"Platform:\s*(.+?)\s*"
-        r"Duration:\s*(.+?)\s*"
-        r"Subjects Discussed:\s*(.+?)\s*"
-        r"Source Link:\s*(.+)\s*",
+        r"On\s+(?P<date>.+?)\s+at\s+(?P<time>.+?),\s+an?\s+(?P<shape>.+?)\s+meeting\s+was\s+held\s+at\s+(?P<place>.+?)\.\s*"
+        r"This meeting was registered under the administration of\s+(?P<official>.+?),\s+(?P<position>.+?)\.\s*"
+        r"The meeting lasted\s+(?P<duration>.+?)\s+and\s+focused\s+on:\s*(?P<subjects>.+?)\s*"
+        r"\*\*Purpose:\*\*\s*(?P<purpose>.+?)\s*"
+        r"(?:\*\*Hosting Official[^*]*:\*\*\s*.+?\s*)?"
+        r"\*\*Participants[^*]*:\*\*\s*(?:The following attendees were present:\s*)?(?P<participants>.+?)\s*"
+        r"\*\*Key Details:\*\*\s*Meeting Identifier:\s*(?P<identifier>[^\n]+?)\s*\n"
+        r".*?Source Link:\s*(?P<link>\S+)",
         re.DOTALL,
     )
 
-    meetings = meeting_pattern.findall(text)
+    meetings = list(meeting_pattern.finditer(text))
     data = []
 
-    for meeting in meetings:
-        (
-            date_str, time_str,
-            official_name, position,
-            meeting_type, place,
-            duration, subjects,
-            purpose, participants,
-            identifier, platform,
-            duration_detail, subjects_detail,
-            link,
-        ) = meeting
+    for m in meetings:
+        date_str     = m.group("date")
+        time_str     = m.group("time")
+        official_name = m.group("official")
+        position     = m.group("position")
+        meeting_type = m.group("shape")
+        place        = m.group("place")
+        duration     = m.group("duration")
+        subjects     = m.group("subjects")
+        purpose      = m.group("purpose")
+        participants = m.group("participants")
+        identifier   = m.group("identifier")
+        link         = m.group("link")
 
         try:
             dt_str = f"{date_str} {time_str}"
